@@ -4,10 +4,10 @@ Use `TxtModLoader` instead of building a C++ DLL. Drop the prebuilt DLL + `modlo
 
 ## 1. Deployment & Proxy Setup
 1. Check target game bitness (`dumpbin /headers Game.exe | findstr machine`):
-   - `x64` -> copy `dist\x64\version.dll`
-   - `x86` -> copy `dist\x86\version.dll`
-2. Check imported DLLs (`dumpbin /imports Game.exe`): rename the copied DLL to one the game imports:
-   - Supported universal proxy names: `version.dll`, `winmm.dll`, `dinput8.dll`, `dxgi.dll`, `xinput1_3.dll`, `xinput1_4.dll`, `xinput9_1_0.dll`, `dsound.dll`, `msimg32.dll` (or `*.asi` for ASI loaders).
+   - `x64` -> use DLLs from `dist\x64\`
+   - `x86` -> use DLLs from `dist\x86\`
+2. Check imported DLLs (`dumpbin /imports Game.exe`) and copy the matching dedicated proxy DLL directly from `dist\x64\<name>.dll` or `dist\x86\<name>.dll` (do **not** rename one proxy DLL to another):
+   - Dedicated proxy DLLs: `version.dll`, `winmm.dll`, `dinput8.dll`, `dxgi.dll`, `xinput1_3.dll`, `xinput1_4.dll`, `xinput9_1_0.dll`, `dsound.dll`, `msimg32.dll`.
 3. Copy `dist\modloader.ini` alongside the DLL. For SteamStub/encrypted executables, set `wait_anchor` + `wait_bytes` in `[Mod]` so patching waits until decrypted.
 4. Write mods in `<GameDir>\mods\01_<mod>.txt`. User can press `F5` (or set `AutoReloadOnSave=1`) to hot-reload without restarting, and inspect `modloader.log` (or press `F9` for live console).
 

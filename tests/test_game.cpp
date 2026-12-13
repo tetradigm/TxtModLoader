@@ -404,6 +404,217 @@ static std::wstring GetExeDirW() {
     return (slash != std::wstring::npos) ? s.substr(0, slash + 1) : L"";
 }
 
+static std::atomic<int> g_simSteamPresentCalls{0};
+static std::atomic<int> g_simSteamMaxDepth{0};
+static uintptr_t g_simSteamHookedAddr = 0;
+using PFN_SimDX11Present = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+static PFN_SimDX11Present g_simSteamOrigPresent = nullptr;
+
+static HRESULT STDMETHODCALLTYPE SimSteamPresent(IDXGISwapChain* sc, UINT syncInterval, UINT flags) {
+    static thread_local int s_depth = 0;
+    struct Guard {
+        int& d;
+        explicit Guard(int& v) : d(v) { ++d; }
+        ~Guard() { --d; }
+    } dg{s_depth};
+
+    int prevMax = g_simSteamMaxDepth.load(std::memory_order_relaxed);
+    while (s_depth > prevMax && !g_simSteamMaxDepth.compare_exchange_weak(prevMax, s_depth)) {}
+
+    g_simSteamPresentCalls.fetch_add(1, std::memory_order_relaxed);
+    if (s_depth > 4) {
+        return E_FAIL; // fail fast if a loop ever occurred
+    }
+    return g_simSteamOrigPresent(sc, syncInterval, flags);
+}
+
+// Minimal instruction length decoder for common function prologues (x86/x64)
+static size_t SimDecodeInsnLen(const uint8_t* p, bool is64, bool& outIsRel32Jmp, int32_t& outRel32) {
+    outIsRel32Jmp = false;
+    outRel32 = 0;
+    size_t pos = 0;
+    bool has66 = false;
+    uint8_t rex = 0;
+    while (pos < 8) {
+        uint8_t b = p[pos];
+        if (b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
+            b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65 || b == 0x66 || b == 0x67) {
+            if (b == 0x66) has66 = true;
+            ++pos;
+        } else {
+            break;
+        }
+    }
+    if (is64 && (p[pos] & 0xF0) == 0x40) {
+        rex = p[pos++];
+    }
+    uint8_t op = p[pos++];
+    if (op == 0x90 || (op >= 0x50 && op <= 0x5F)) {
+        return pos;
+    }
+    if (op == 0xE9) {
+        outIsRel32Jmp = true;
+        std::memcpy(&outRel32, p + pos, 4);
+        return pos + 4;
+    }
+    if (op >= 0xB8 && op <= 0xBF) {
+        if (is64 && (rex & 0x08)) return pos + 8;
+        return pos + (has66 ? 2 : 4);
+    }
+    bool hasModRm = false;
+    size_t immBytes = 0;
+    if (op == 0x0F) {
+        uint8_t op2 = p[pos++];
+        if (op2 == 0x1E || op2 == 0x1F) hasModRm = true;
+        else return 0;
+    } else if (op == 0x89 || op == 0x8B || op == 0x8D || op == 0x85 || op == 0x33 || op == 0x39 || op == 0x3B || op == 0x2B || op == 0xFF) {
+        hasModRm = true;
+    } else if (op == 0x80 || op == 0x83 || op == 0xC6) {
+        hasModRm = true;
+        immBytes = 1;
+    } else if (op == 0x81 || op == 0xC7) {
+        hasModRm = true;
+        immBytes = has66 ? 2 : 4;
+    } else {
+        return 0;
+    }
+    if (hasModRm) {
+        uint8_t modrm = p[pos++];
+        uint8_t mod = (modrm >> 6) & 3;
+        uint8_t rm = modrm & 7;
+        if (mod != 3) {
+            bool hasSib = (rm == 4);
+            uint8_t sibBase = 0;
+            if (hasSib) sibBase = p[pos++] & 7;
+            if (mod == 0 && rm == 5) {
+                if (is64) return 0; // RIP-relative not expected in prologue; refuse rather than mis-relocate
+                pos += 4;
+            } else if (mod == 0 && hasSib && sibBase == 5) {
+                pos += 4;
+            } else if (mod == 1) {
+                pos += 1;
+            } else if (mod == 2) {
+                pos += 4;
+            }
+        }
+    }
+    return pos + immBytes;
+}
+
+static bool InstallSimSteamDetour(uintptr_t targetAddr) {
+#if defined(_WIN64)
+    constexpr bool kIs64 = true;
+#else
+    constexpr bool kIs64 = false;
+#endif
+    const uint8_t* code = reinterpret_cast<const uint8_t*>(targetAddr);
+    size_t stolen = 0;
+    uint8_t caveBuf[128] = {};
+    size_t trampPos = 32;
+
+    // Allocate an RWX cave within +-2GB of targetAddr
+    uintptr_t caveAddr = 0;
+    for (uintptr_t off = 0x10000; off < 0x40000000ULL; off += 0x10000) {
+        for (int dir = 0; dir < 2; ++dir) {
+            uintptr_t tryAddr = (dir == 0) ? (targetAddr + off) : ((targetAddr > off) ? (targetAddr - off) : 0);
+            tryAddr &= ~uintptr_t(0xFFFF);
+            if (!tryAddr) continue;
+            void* p = VirtualAlloc(reinterpret_cast<LPVOID>(tryAddr), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            if (p) {
+                intptr_t d = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(p)) - static_cast<intptr_t>(targetAddr);
+                if (d > -0x70000000LL && d < 0x70000000LL) {
+                    caveAddr = reinterpret_cast<uintptr_t>(p);
+                    break;
+                }
+                VirtualFree(p, 0, MEM_RELEASE);
+            }
+        }
+        if (caveAddr) break;
+    }
+    if (!caveAddr) return false;
+
+    while (stolen < 5) {
+        bool isRelJmp = false;
+        int32_t rel32 = 0;
+        size_t len = SimDecodeInsnLen(code + stolen, kIs64, isRelJmp, rel32);
+        if (len == 0 || stolen + len > 32) return false;
+        if (isRelJmp) {
+            uintptr_t jmpDest = static_cast<uintptr_t>(static_cast<intptr_t>(targetAddr + stolen + len) + rel32);
+#if defined(_WIN64)
+            caveBuf[trampPos + 0] = 0xFF;
+            caveBuf[trampPos + 1] = 0x25;
+            uint32_t z = 0;
+            std::memcpy(caveBuf + trampPos + 2, &z, 4);
+            std::memcpy(caveBuf + trampPos + 6, &jmpDest, 8);
+            trampPos += 14;
+#else
+            int32_t newRel = static_cast<int32_t>(static_cast<intptr_t>(jmpDest) - static_cast<intptr_t>(caveAddr + trampPos + 5));
+            caveBuf[trampPos] = 0xE9;
+            std::memcpy(caveBuf + trampPos + 1, &newRel, 4);
+            trampPos += 5;
+#endif
+        } else {
+            std::memcpy(caveBuf + trampPos, code + stolen, len);
+            trampPos += len;
+        }
+        stolen += len;
+    }
+
+    uintptr_t resumeVa = targetAddr + stolen;
+#if defined(_WIN64)
+    caveBuf[0] = 0xFF;
+    caveBuf[1] = 0x25;
+    uint32_t z = 0;
+    uintptr_t detourVa = reinterpret_cast<uintptr_t>(&SimSteamPresent);
+    std::memcpy(caveBuf + 2, &z, 4);
+    std::memcpy(caveBuf + 6, &detourVa, 8);
+
+    caveBuf[trampPos + 0] = 0xFF;
+    caveBuf[trampPos + 1] = 0x25;
+    std::memcpy(caveBuf + trampPos + 2, &z, 4);
+    std::memcpy(caveBuf + trampPos + 6, &resumeVa, 8);
+#else
+    int32_t detourRel = static_cast<int32_t>(static_cast<intptr_t>(reinterpret_cast<uintptr_t>(&SimSteamPresent)) - static_cast<intptr_t>(caveAddr + 5));
+    caveBuf[0] = 0xE9;
+    std::memcpy(caveBuf + 1, &detourRel, 4);
+
+    int32_t resRel = static_cast<int32_t>(static_cast<intptr_t>(resumeVa) - static_cast<intptr_t>(caveAddr + trampPos + 5));
+    caveBuf[trampPos] = 0xE9;
+    std::memcpy(caveBuf + trampPos + 1, &resRel, 4);
+#endif
+
+    std::memcpy(reinterpret_cast<void*>(caveAddr), caveBuf, sizeof(caveBuf));
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(caveAddr), sizeof(caveBuf));
+    g_simSteamOrigPresent = reinterpret_cast<PFN_SimDX11Present>(caveAddr + 32);
+    g_simSteamHookedAddr = targetAddr;
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(targetAddr), stolen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    uint8_t patch[32];
+    std::memset(patch, 0x90, stolen);
+    int32_t caveRel = static_cast<int32_t>(static_cast<intptr_t>(caveAddr) - static_cast<intptr_t>(targetAddr + 5));
+    patch[0] = 0xE9;
+    std::memcpy(patch + 1, &caveRel, 4);
+    std::memcpy(reinterpret_cast<void*>(targetAddr), patch, stolen);
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<LPVOID>(targetAddr), stolen, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(targetAddr), stolen);
+    return true;
+}
+
+static volatile uint64_t g_overflowSink = 0;
+
+__declspec(noinline) static uint64_t TriggerStackOverflow(uint64_t depth) {
+    volatile uint8_t pad[1024];
+    pad[0] = static_cast<uint8_t>(depth);
+    pad[1023] = static_cast<uint8_t>(depth >> 8);
+    g_overflowSink += pad[0] + pad[1023];
+    if (depth == 0xFFFFFFFFFFFFULL) return 0;
+    return TriggerStackOverflow(depth + 1) + 1;
+}
+
 #define ASSERT_TRUE(cond, msg) \
     do { \
         if (!(cond)) { \
@@ -420,6 +631,8 @@ int main(int argc, char** argv) {
     bool proxySmokeWinmm = false;
     bool proxySmokeXinput = false;
     bool proxySmokeChain = false;
+    bool steamOverlayCompat = false;
+    bool crashOverflowTest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-redirect-check") == 0) {
             noRedirectCheck = true;
@@ -429,6 +642,10 @@ int main(int argc, char** argv) {
             proxySmokeXinput = true;
         } else if (std::strcmp(argv[i], "--proxy-smoke-chain") == 0) {
             proxySmokeChain = true;
+        } else if (std::strcmp(argv[i], "--steam-overlay-compat") == 0) {
+            steamOverlayCompat = true;
+        } else if (std::strcmp(argv[i], "--crash-overflow-test") == 0) {
+            crashOverflowTest = true;
         }
     }
 
@@ -497,6 +714,132 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(logTxt.find("winmm_chain.dll") != std::string::npos,
                     "modloader.log missing winmm_chain.dll path");
         std::printf("[PASS] Proxy smoke test (relative ChainDll + LastError + early log) succeeded!\n");
+        return 0;
+    }
+
+    if (steamOverlayCompat) {
+        HMODULE hD3d11 = LoadLibraryW(L"d3d11.dll");
+        ASSERT_TRUE(hD3d11 != nullptr, "Failed loading d3d11.dll in steam-overlay-compat");
+        using PFN_D3D11Create = HRESULT(WINAPI*)(
+            IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+            const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+        auto fnCreate = reinterpret_cast<PFN_D3D11Create>(
+            reinterpret_cast<void*>(GetProcAddress(hD3d11, "D3D11CreateDeviceAndSwapChain")));
+        ASSERT_TRUE(fnCreate != nullptr, "D3D11CreateDeviceAndSwapChain missing");
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"TMLSteamCompatWnd";
+        RegisterClassExW(&wc);
+
+        HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"SteamCompat", WS_OVERLAPPEDWINDOW,
+                                    0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
+        ASSERT_TRUE(hwnd != nullptr, "CreateWindowExW failed in steam-overlay-compat");
+
+        DXGI_SWAP_CHAIN_DESC sd{};
+        sd.BufferCount = 1;
+        sd.BufferDesc.Width = 640;
+        sd.BufferDesc.Height = 480;
+        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.OutputWindow = hwnd;
+        sd.SampleDesc.Count = 1;
+        sd.Windowed = TRUE;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        IDXGISwapChain* sc1 = nullptr;
+        ID3D11Device* dev1 = nullptr;
+        ID3D11DeviceContext* ctx1 = nullptr;
+        D3D_FEATURE_LEVEL fl{};
+        HRESULT hr = fnCreate(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                              D3D11_SDK_VERSION, &sd, &sc1, &dev1, &fl, &ctx1);
+        if (FAILED(hr)) {
+            hr = fnCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                          D3D11_SDK_VERSION, &sd, &sc1, &dev1, &fl, &ctx1);
+        }
+        ASSERT_TRUE(SUCCEEDED(hr) && sc1 != nullptr, "Initial D3D11CreateDeviceAndSwapChain failed");
+
+        void** vt1 = *reinterpret_cast<void***>(sc1);
+        uintptr_t dxgiPresent = reinterpret_cast<uintptr_t>(vt1[8]);
+        HMODULE hSysDxgi = GetModuleHandleW(L"dxgi.dll");
+        HMODULE presentMod = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(dxgiPresent), &presentMod);
+        ASSERT_TRUE(hSysDxgi != nullptr && presentMod == hSysDxgi,
+                    "Initial IDXGISwapChain::Present not in dxgi.dll");
+        ASSERT_TRUE(InstallSimSteamDetour(dxgiPresent),
+                    "Failed installing simulated Steam inline detour on dxgi!Present");
+
+        sc1->Release();
+        ctx1->Release();
+        dev1->Release();
+
+        // Now load TxtModLoader (xinput1_3.dll) and wait for its DX11 inline hook
+        HMODULE hTml = LoadLibraryW((exeDir + L"xinput1_3.dll").c_str());
+        ASSERT_TRUE(hTml != nullptr, "Failed loading local xinput1_3.dll in steam-overlay-compat");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[GUI] DX11 IDXGISwapChain inline hooks installed.", 1, 5000),
+                    "Timed out waiting for DX11 inline hooks in steam-overlay-compat");
+
+        // Create second swapchain (simulates game creating/recreating its swapchain after TML hooked)
+        IDXGISwapChain* sc2 = nullptr;
+        ID3D11Device* dev2 = nullptr;
+        ID3D11DeviceContext* ctx2 = nullptr;
+        hr = fnCreate(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                      D3D11_SDK_VERSION, &sd, &sc2, &dev2, &fl, &ctx2);
+        if (FAILED(hr)) {
+            hr = fnCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                          D3D11_SDK_VERSION, &sd, &sc2, &dev2, &fl, &ctx2);
+        }
+        ASSERT_TRUE(SUCCEEDED(hr) && sc2 != nullptr, "Second D3D11CreateDeviceAndSwapChain failed");
+
+        void** vt2 = *reinterpret_cast<void***>(sc2);
+        uintptr_t curPresent = reinterpret_cast<uintptr_t>(vt2[8]);
+        ASSERT_TRUE(curPresent == g_simSteamHookedAddr,
+                    "IDXGISwapChain vtable[8] was overwritten; Steam IsAlreadyHooked would re-hook and loop!");
+        ASSERT_TRUE(*reinterpret_cast<const uint8_t*>(curPresent) == 0xE9,
+                    "dxgi!Present does not start with inline E9 detour");
+
+        for (int f = 0; f < 5; ++f) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            HRESULT phr = sc2->Present(0, 0);
+            ASSERT_TRUE(SUCCEEDED(phr), "sc2->Present failed in steam-overlay-compat");
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        HRESULT rhr = sc2->ResizeBuffers(0, 320, 240, DXGI_FORMAT_UNKNOWN, 0);
+        ASSERT_TRUE(SUCCEEDED(rhr), "sc2->ResizeBuffers failed in steam-overlay-compat");
+        ASSERT_TRUE(SUCCEEDED(sc2->Present(0, 0)), "Post-resize Present failed in steam-overlay-compat");
+
+        ASSERT_TRUE(g_simSteamPresentCalls.load() >= 5,
+                    "Simulated Steam Present hook was bypassed or did not run");
+        ASSERT_TRUE(g_simSteamMaxDepth.load() == 1,
+                    "Simulated Steam Present experienced recursion!");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[GUI] First overlay frame rendered (DX11).", 1, 2000),
+                    "TML DX11 overlay did not render with simulated Steam hook active");
+
+        sc2->Release();
+        ctx2->Release();
+        dev2->Release();
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        std::printf("[PASS] Steam overlay compatibility test succeeded (calls=%d, maxDepth=%d)!\n",
+                    g_simSteamPresentCalls.load(), g_simSteamMaxDepth.load());
+        return 0;
+    }
+
+    if (crashOverflowTest) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        HMODULE hTml = LoadLibraryW((exeDir + L"xinput1_3.dll").c_str());
+        ASSERT_TRUE(hTml != nullptr, "Failed loading local xinput1_3.dll in crash-overflow-test");
+        ASSERT_TRUE(WaitForLogContains(logPath, "Crash logger: INSTALLED", 1, 5000),
+                    "Timed out waiting for Crash logger: INSTALLED");
+        uint64_t r = TriggerStackOverflow(1);
+        std::printf("unreachable %llu\n", static_cast<unsigned long long>(r));
         return 0;
     }
 
@@ -652,8 +995,8 @@ int main(int argc, char** argv) {
     {
         HMODULE hD3d11 = LoadLibraryW(L"d3d11.dll");
         ASSERT_TRUE(hD3d11 != nullptr, "Failed loading d3d11.dll for overlay test");
-        ASSERT_TRUE(WaitForLogContains(logPath, "[GUI] DX11 IDXGISwapChain vtable hooks installed.", 1, 3000),
-                    "Timed out waiting for DX11 vtable hook installation");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[GUI] DX11 IDXGISwapChain inline hooks installed.", 1, 3000),
+                    "Timed out waiting for DX11 inline hook installation");
 
         using PFN_D3D11Create = HRESULT(WINAPI*)(
             IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
@@ -695,6 +1038,22 @@ int main(int argc, char** argv) {
                           D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
         }
         ASSERT_TRUE(SUCCEEDED(hr) && sc != nullptr, "D3D11CreateDeviceAndSwapChain failed in test_game");
+
+        {
+            void** vt = *reinterpret_cast<void***>(sc);
+            HMODULE hSysDxgi = GetModuleHandleW(L"dxgi.dll");
+            HMODULE presentMod = nullptr;
+            HMODULE resizeMod = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(vt[8]), &presentMod);
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(vt[13]), &resizeMod);
+            ASSERT_TRUE(hSysDxgi != nullptr && presentMod == hSysDxgi && resizeMod == hSysDxgi,
+                        "DX11 IDXGISwapChain vtable slots must remain inside dxgi.dll (inline hook, not vtable patch)");
+            const uint8_t* pBytes = reinterpret_cast<const uint8_t*>(vt[8]);
+            const bool isInlineE9 = (pBytes[0] == 0xE9) || (pBytes[0] == 0xEB && pBytes[1] == 0xF9 && pBytes[-5] == 0xE9);
+            ASSERT_TRUE(isInlineE9, "IDXGISwapChain::Present was not inline-detoured with E9");
+        }
 
         for (int f = 0; f < 10; ++f) {
             MSG msg{};

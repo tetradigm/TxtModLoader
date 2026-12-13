@@ -53,10 +53,31 @@ using PFN_D3D11CreateDeviceAndSwapChain = HRESULT(WINAPI*)(
     IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
     const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 
-void** g_dx11VTable = nullptr;
+struct InlineHook {
+    uintptr_t targetAddr = 0;
+    std::vector<uint8_t> origBytes;
+    std::vector<uint8_t> patchBytes;
+    bool installed = false;
+};
+
+struct RecursionDepthGuard {
+    int& d;
+    explicit RecursionDepthGuard(int& v) : d(v) { ++d; }
+    ~RecursionDepthGuard() { --d; }
+    RecursionDepthGuard(const RecursionDepthGuard&) = delete;
+    RecursionDepthGuard& operator=(const RecursionDepthGuard&) = delete;
+};
+
+constexpr int kMaxHookInstallAttempts = 5;
+constexpr uint64_t kHookRetryCooldownMs = 500;
+
+InlineHook g_dx11PresentHook;
+InlineHook g_dx11ResizeHook;
 PFN_DX11Present g_origDx11Present = nullptr;
 PFN_DX11ResizeBuffers g_origDx11ResizeBuffers = nullptr;
-bool g_dx11Hooked = false;
+std::atomic<bool> g_dx11Hooked{false};
+int g_dx11InstallAttempts = 0;
+uint64_t g_dx11LastAttemptMs = 0;
 ID3D11Device* g_dx11Device = nullptr;
 ID3D11DeviceContext* g_dx11Ctx = nullptr;
 ID3D11RenderTargetView* g_dx11Rtv = nullptr;
@@ -69,11 +90,15 @@ using PFN_DX9EndScene = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*);
 using PFN_DX9Present = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 using PFN_DX9Reset = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 
-void** g_dx9VTable = nullptr;
+InlineHook g_dx9ResetHook;
+InlineHook g_dx9PresentHook;
+InlineHook g_dx9EndSceneHook;
 PFN_DX9EndScene g_origDx9EndScene = nullptr;
 PFN_DX9Present g_origDx9Present = nullptr;
 PFN_DX9Reset g_origDx9Reset = nullptr;
-bool g_dx9Hooked = false;
+std::atomic<bool> g_dx9Hooked{false};
+int g_dx9InstallAttempts = 0;
+uint64_t g_dx9LastAttemptMs = 0;
 IDirect3DDevice9* g_dx9Device = nullptr;
 HWND g_dx9Hwnd = nullptr;
 bool g_dx9RenderedThisFrame = false;
@@ -81,10 +106,11 @@ uikit::Dx9Backend g_dx9Ui;
 
 // OpenGL Overlay State
 using PFN_wglSwapBuffers = BOOL(WINAPI*)(HDC);
+InlineHook g_wglSwapHook;
 PFN_wglSwapBuffers g_origWglSwapBuffers = nullptr;
-uintptr_t g_wglSwapTargetAddr = 0;
-std::vector<uint8_t> g_wglSwapOrigBytes;
-bool g_oglHooked = false;
+std::atomic<bool> g_oglHooked{false};
+int g_oglInstallAttempts = 0;
+uint64_t g_oglLastAttemptMs = 0;
 uikit::GlBackend g_glUi;
 
 // Popup Fallback State
@@ -116,16 +142,111 @@ bool SafeReadPtr(const void* addr, void* out, size_t len) {
     return mem::SafeRead(reinterpret_cast<uintptr_t>(addr), out, len);
 }
 
-bool PatchVTableSlot(void** vtable, size_t slot, void* target, void** outOrig) {
-    DWORD oldProt = 0;
-    if (!VirtualProtect(&vtable[slot], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+template <typename FnPtr>
+bool InstallInlineHook(uintptr_t targetAddr, void* detour, FnPtr& outOrig, InlineHook& hook, const char* label) {
+    if (hook.installed) return true;
+    if (targetAddr == 0 || !detour) return false;
+
+    // If the target starts with a hotpatch `jmp short -5` (EB F9) and the 5-byte
+    // padding slot before it already holds a JMP (E9), hook the -5 slot instead.
+    uint8_t head[2] = {};
+    if (targetAddr > 5 && mem::SafeRead(targetAddr, head, sizeof(head)) &&
+        head[0] == 0xEB && head[1] == 0xF9) {
+        uint8_t prevOp = 0;
+        if (mem::SafeRead(targetAddr - 5, &prevOp, 1) && prevOp == 0xE9) {
+            targetAddr -= 5;
+        }
+    }
+
+    size_t stolen = 0;
+    if (!mem::ComputeStolenLength(targetAddr, 5, stolen) || stolen < 5) {
+        logger::LogWarn("[GUI] Inline hook LDE failed on %s at 0x%llX.",
+                        label ? label : "target",
+                        static_cast<unsigned long long>(targetAddr));
         return false;
     }
-    if (outOrig) *outOrig = vtable[slot];
-    vtable[slot] = target;
-    DWORD dummy = 0;
-    VirtualProtect(&vtable[slot], sizeof(void*), oldProt, &dummy);
+
+    constexpr size_t kCaveSize = 160;
+    uint8_t* cave = mem::AllocPersistentCaveNear(targetAddr, kCaveSize);
+    if (!cave) {
+        logger::LogWarn("[GUI] AllocPersistentCaveNear failed on %s.", label ? label : "target");
+        return false;
+    }
+
+#ifdef TML_X64
+    // Place the detour pointer at cave[16..23] and trampoline at cave+32 so an
+    // external overlay following E9 (1 hop) and overwriting cave[0..13] never
+    // clobbers our detour pointer or trampoline.
+    std::memset(cave, 0x90, 32);
+    cave[0] = 0xFF;
+    cave[1] = 0x25;
+    uint32_t disp = 10; // next RIP is cave + 6; +10 lands at cave + 16
+    std::memcpy(cave + 2, &disp, sizeof(disp));
+    uintptr_t detourAddr = reinterpret_cast<uintptr_t>(detour);
+    std::memcpy(cave + 16, &detourAddr, sizeof(detourAddr));
+    uint8_t* tramp = cave + 32;
+    constexpr size_t kTrampCap = kCaveSize - 32;
+#else
+    std::memset(cave, 0x90, 16);
+    mem::EmitJmpAbs(cave, reinterpret_cast<uintptr_t>(detour));
+    uint8_t* tramp = cave + 16;
+    constexpr size_t kTrampCap = kCaveSize - 16;
+#endif
+
+    size_t written = 0;
+    if (!mem::BuildRelocatedTrampoline(targetAddr, stolen, tramp, kTrampCap, written)) {
+        logger::LogWarn("[GUI] BuildRelocatedTrampoline failed on %s at 0x%llX.",
+                        label ? label : "target",
+                        static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), cave, kCaveSize);
+
+    std::vector<uint8_t> orig(stolen);
+    if (!mem::SafeRead(targetAddr, orig.data(), orig.size())) {
+        return false;
+    }
+
+    std::vector<uint8_t> patch(stolen, 0x90);
+    if (!mem::EmitJmpRel32(patch.data(), targetAddr, reinterpret_cast<uintptr_t>(cave))) {
+        logger::LogWarn("[GUI] EmitJmpRel32 out of range for %s.", label ? label : "target");
+        return false;
+    }
+
+    outOrig = reinterpret_cast<FnPtr>(tramp);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    if (!mem::WritePatchBytesDirect(targetAddr, patch.data(), patch.size())) {
+        outOrig = nullptr;
+        logger::LogWarn("[GUI] WritePatchBytesDirect failed on %s at 0x%llX.",
+                        label ? label : "target",
+                        static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+
+    hook.targetAddr = targetAddr;
+    hook.origBytes = std::move(orig);
+    hook.patchBytes = std::move(patch);
+    hook.installed = true;
     return true;
+}
+
+void RemoveInlineHook(InlineHook& hook, bool forceRestore) {
+    if (!hook.installed || hook.targetAddr == 0 || hook.origBytes.empty()) {
+        hook.installed = false;
+        return;
+    }
+    bool shouldRestore = forceRestore;
+    if (!shouldRestore && hook.patchBytes.size() == hook.origBytes.size()) {
+        std::vector<uint8_t> cur(hook.patchBytes.size());
+        if (mem::SafeRead(hook.targetAddr, cur.data(), cur.size()) && cur == hook.patchBytes) {
+            shouldRestore = true;
+        }
+    }
+    if (shouldRestore) {
+        mem::WritePatchBytesDirect(hook.targetAddr, hook.origBytes.data(), hook.origBytes.size());
+    }
+    hook.installed = false;
 }
 
 void QueryRenderDimensions(HWND hwnd, UINT bufW, UINT bufH, float& outW, float& outH) {
@@ -316,7 +437,17 @@ void** UnwrapDxgiVTable(IDXGISwapChain* dummySc, HWND dummyWnd) {
 }
 
 HRESULT STDMETHODCALLTYPE hkDX11Present(IDXGISwapChain* sc, UINT syncInterval, UINT flags) {
-    if (g_stopRequested.load(std::memory_order_acquire)) {
+    static thread_local int s_depth = 0;
+    RecursionDepthGuard dg{s_depth};
+    if (s_depth > 8) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+            logger::LogError("[GUI] Recursion depth exceeded in hkDX11Present; aborting loop.");
+        }
+        return S_OK;
+    }
+    if (s_depth > 1 || g_stopRequested.load(std::memory_order_acquire) ||
+        !g_dx11Hooked.load(std::memory_order_acquire) || (flags & DXGI_PRESENT_TEST) != 0) {
         return g_origDx11Present(sc, syncInterval, flags);
     }
 
@@ -466,6 +597,20 @@ HRESULT STDMETHODCALLTYPE hkDX11Present(IDXGISwapChain* sc, UINT syncInterval, U
 
 HRESULT STDMETHODCALLTYPE hkDX11ResizeBuffers(
     IDXGISwapChain* sc, UINT bufferCount, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
+    static thread_local int s_depth = 0;
+    RecursionDepthGuard dg{s_depth};
+    if (s_depth > 8) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+            logger::LogError("[GUI] Recursion depth exceeded in hkDX11ResizeBuffers; aborting loop.");
+        }
+        return S_OK;
+    }
+    if (s_depth > 1 || g_stopRequested.load(std::memory_order_acquire) ||
+        !g_dx11Hooked.load(std::memory_order_acquire)) {
+        return g_origDx11ResizeBuffers(sc, bufferCount, w, h, fmt, flags);
+    }
+
     if (g_uiReady.load(std::memory_order_acquire) &&
         g_activeBackend.load(std::memory_order_acquire) == static_cast<int>(ActiveBackend::DX11) &&
         sc == g_dx11SwapChain.load(std::memory_order_acquire)) {
@@ -476,9 +621,15 @@ HRESULT STDMETHODCALLTYPE hkDX11ResizeBuffers(
 }
 
 bool TryInstallDx11Hook() {
-    if (g_dx11Hooked) return true;
+    if (g_dx11Hooked.load(std::memory_order_acquire)) return true;
     HMODULE hD3d11 = GetSystemModuleIfLoaded(L"d3d11.dll");
     if (!hD3d11) return false;
+
+    if (g_dx11InstallAttempts >= kMaxHookInstallAttempts) return false;
+    uint64_t now = GetTickCount64();
+    if (g_dx11LastAttemptMs != 0 && (now - g_dx11LastAttemptMs) < kHookRetryCooldownMs) return false;
+    g_dx11LastAttemptMs = now;
+    ++g_dx11InstallAttempts;
 
     auto fnCreate = reinterpret_cast<PFN_D3D11CreateDeviceAndSwapChain>(
         reinterpret_cast<void*>(GetProcAddress(hD3d11, "D3D11CreateDeviceAndSwapChain")));
@@ -523,12 +674,23 @@ bool TryInstallDx11Hook() {
     if (SUCCEEDED(hr) && dummySc) {
         void** vt = UnwrapDxgiVTable(dummySc, dummyWnd);
         if (vt) {
-            g_dx11VTable = vt;
-            ok = PatchVTableSlot(vt, 8, reinterpret_cast<void*>(&hkDX11Present),
-                                 reinterpret_cast<void**>(&g_origDx11Present)) &&
-                 PatchVTableSlot(vt, 13, reinterpret_cast<void*>(&hkDX11ResizeBuffers),
-                                 reinterpret_cast<void**>(&g_origDx11ResizeBuffers));
-            g_dx11Hooked = ok;
+            uintptr_t presentAddr = 0;
+            uintptr_t resizeAddr = 0;
+            if (SafeReadPtr(&vt[8], &presentAddr, sizeof(presentAddr)) &&
+                SafeReadPtr(&vt[13], &resizeAddr, sizeof(resizeAddr))) {
+                ok = InstallInlineHook(presentAddr, reinterpret_cast<void*>(&hkDX11Present),
+                                       g_origDx11Present, g_dx11PresentHook, "IDXGISwapChain::Present");
+                if (ok) {
+                    ok = InstallInlineHook(resizeAddr, reinterpret_cast<void*>(&hkDX11ResizeBuffers),
+                                           g_origDx11ResizeBuffers, g_dx11ResizeHook, "IDXGISwapChain::ResizeBuffers");
+                    if (!ok) {
+                        RemoveInlineHook(g_dx11PresentHook, true);
+                        g_origDx11Present = nullptr;
+                        g_origDx11ResizeBuffers = nullptr;
+                    }
+                }
+            }
+            g_dx11Hooked.store(ok, std::memory_order_release);
         }
     }
 
@@ -539,24 +701,32 @@ bool TryInstallDx11Hook() {
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
     if (ok) {
-        logger::LogInfo("[GUI] DX11 IDXGISwapChain vtable hooks installed.");
+        logger::LogInfo("[GUI] DX11 IDXGISwapChain inline hooks installed.");
     }
     return ok;
 }
 
-void UnhookDx11() {
-    if (g_dx11Hooked && g_dx11VTable) {
-        if (g_origDx11Present) PatchVTableSlot(g_dx11VTable, 8, reinterpret_cast<void*>(g_origDx11Present), nullptr);
-        if (g_origDx11ResizeBuffers) PatchVTableSlot(g_dx11VTable, 13, reinterpret_cast<void*>(g_origDx11ResizeBuffers), nullptr);
-    }
-    g_dx11Hooked = false;
+void UnhookDx11(bool forceRestore) {
+    g_dx11Hooked.store(false, std::memory_order_release);
+    RemoveInlineHook(g_dx11ResizeHook, forceRestore);
+    RemoveInlineHook(g_dx11PresentHook, forceRestore);
 }
 
 // ============================================================================
 // DX9 Overlay Implementation
 // ============================================================================
 HRESULT STDMETHODCALLTYPE hkDX9EndScene(IDirect3DDevice9* dev) {
-    if (g_stopRequested.load(std::memory_order_acquire)) {
+    static thread_local int s_depth = 0;
+    RecursionDepthGuard dg{s_depth};
+    if (s_depth > 8) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+            logger::LogError("[GUI] Recursion depth exceeded in hkDX9EndScene; aborting loop.");
+        }
+        return S_OK;
+    }
+    if (s_depth > 1 || g_stopRequested.load(std::memory_order_acquire) ||
+        !g_dx9Hooked.load(std::memory_order_acquire)) {
         return g_origDx9EndScene(dev);
     }
 
@@ -639,11 +809,39 @@ HRESULT STDMETHODCALLTYPE hkDX9EndScene(IDirect3DDevice9* dev) {
 
 HRESULT STDMETHODCALLTYPE hkDX9Present(
     IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
+    static thread_local int s_depth = 0;
+    RecursionDepthGuard dg{s_depth};
+    if (s_depth > 8) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+            logger::LogError("[GUI] Recursion depth exceeded in hkDX9Present; aborting loop.");
+        }
+        return S_OK;
+    }
+    if (s_depth > 1 || g_stopRequested.load(std::memory_order_acquire) ||
+        !g_dx9Hooked.load(std::memory_order_acquire)) {
+        return g_origDx9Present(dev, src, dst, wnd, dirty);
+    }
+    HRESULT hr = g_origDx9Present(dev, src, dst, wnd, dirty);
     g_dx9RenderedThisFrame = false;
-    return g_origDx9Present(dev, src, dst, wnd, dirty);
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hkDX9Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
+    static thread_local int s_depth = 0;
+    RecursionDepthGuard dg{s_depth};
+    if (s_depth > 8) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+            logger::LogError("[GUI] Recursion depth exceeded in hkDX9Reset; aborting loop.");
+        }
+        return S_OK;
+    }
+    if (s_depth > 1 || g_stopRequested.load(std::memory_order_acquire) ||
+        !g_dx9Hooked.load(std::memory_order_acquire)) {
+        return g_origDx9Reset(dev, pp);
+    }
+
     if (g_uiReady.load(std::memory_order_acquire) &&
         g_activeBackend.load(std::memory_order_acquire) == static_cast<int>(ActiveBackend::DX9) &&
         dev == g_dx9Device) {
@@ -661,9 +859,15 @@ HRESULT STDMETHODCALLTYPE hkDX9Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETER
 }
 
 bool TryInstallDx9Hook() {
-    if (g_dx9Hooked) return true;
+    if (g_dx9Hooked.load(std::memory_order_acquire)) return true;
     HMODULE hD3d9 = GetSystemModuleIfLoaded(L"d3d9.dll");
     if (!hD3d9) return false;
+
+    if (g_dx9InstallAttempts >= kMaxHookInstallAttempts) return false;
+    uint64_t now = GetTickCount64();
+    if (g_dx9LastAttemptMs != 0 && (now - g_dx9LastAttemptMs) < kHookRetryCooldownMs) return false;
+    g_dx9LastAttemptMs = now;
+    ++g_dx9InstallAttempts;
 
     auto fnCreate9 = reinterpret_cast<PFN_Direct3DCreate9>(
         reinterpret_cast<void*>(GetProcAddress(hD3d9, "Direct3DCreate9")));
@@ -697,15 +901,33 @@ bool TryInstallDx9Hook() {
         }
         if (SUCCEEDED(hr) && dev) {
             void** vt = nullptr;
-            if (SafeReadPtr(dev, &vt, sizeof(vt)) && vt) {
-                g_dx9VTable = vt;
-                ok = PatchVTableSlot(vt, 16, reinterpret_cast<void*>(&hkDX9Reset),
-                                     reinterpret_cast<void**>(&g_origDx9Reset)) &&
-                     PatchVTableSlot(vt, 17, reinterpret_cast<void*>(&hkDX9Present),
-                                     reinterpret_cast<void**>(&g_origDx9Present)) &&
-                     PatchVTableSlot(vt, 42, reinterpret_cast<void*>(&hkDX9EndScene),
-                                     reinterpret_cast<void**>(&g_origDx9EndScene));
-                g_dx9Hooked = ok;
+            uintptr_t resetAddr = 0;
+            uintptr_t presentAddr = 0;
+            uintptr_t endSceneAddr = 0;
+            if (SafeReadPtr(dev, &vt, sizeof(vt)) && vt &&
+                SafeReadPtr(&vt[16], &resetAddr, sizeof(resetAddr)) &&
+                SafeReadPtr(&vt[17], &presentAddr, sizeof(presentAddr)) &&
+                SafeReadPtr(&vt[42], &endSceneAddr, sizeof(endSceneAddr))) {
+                ok = InstallInlineHook(resetAddr, reinterpret_cast<void*>(&hkDX9Reset),
+                                       g_origDx9Reset, g_dx9ResetHook, "IDirect3DDevice9::Reset");
+                if (ok) {
+                    ok = InstallInlineHook(presentAddr, reinterpret_cast<void*>(&hkDX9Present),
+                                           g_origDx9Present, g_dx9PresentHook, "IDirect3DDevice9::Present");
+                    if (ok) {
+                        ok = InstallInlineHook(endSceneAddr, reinterpret_cast<void*>(&hkDX9EndScene),
+                                               g_origDx9EndScene, g_dx9EndSceneHook, "IDirect3DDevice9::EndScene");
+                        if (!ok) {
+                            RemoveInlineHook(g_dx9PresentHook, true);
+                            g_origDx9Present = nullptr;
+                        }
+                    }
+                    if (!ok) {
+                        RemoveInlineHook(g_dx9ResetHook, true);
+                        g_origDx9Reset = nullptr;
+                        g_origDx9EndScene = nullptr;
+                    }
+                }
+                g_dx9Hooked.store(ok, std::memory_order_release);
             }
             dev->Release();
         }
@@ -715,25 +937,33 @@ bool TryInstallDx9Hook() {
     d3d->Release();
 
     if (ok) {
-        logger::LogInfo("[GUI] DX9 IDirect3DDevice9 vtable hooks installed.");
+        logger::LogInfo("[GUI] DX9 IDirect3DDevice9 inline hooks installed.");
     }
     return ok;
 }
 
-void UnhookDx9() {
-    if (g_dx9Hooked && g_dx9VTable) {
-        if (g_origDx9Reset) PatchVTableSlot(g_dx9VTable, 16, reinterpret_cast<void*>(g_origDx9Reset), nullptr);
-        if (g_origDx9Present) PatchVTableSlot(g_dx9VTable, 17, reinterpret_cast<void*>(g_origDx9Present), nullptr);
-        if (g_origDx9EndScene) PatchVTableSlot(g_dx9VTable, 42, reinterpret_cast<void*>(g_origDx9EndScene), nullptr);
-    }
-    g_dx9Hooked = false;
+void UnhookDx9(bool forceRestore) {
+    g_dx9Hooked.store(false, std::memory_order_release);
+    RemoveInlineHook(g_dx9EndSceneHook, forceRestore);
+    RemoveInlineHook(g_dx9PresentHook, forceRestore);
+    RemoveInlineHook(g_dx9ResetHook, forceRestore);
 }
 
 // ============================================================================
 // OpenGL Overlay Implementation
 // ============================================================================
 BOOL WINAPI hkWglSwapBuffers(HDC hdc) {
-    if (g_stopRequested.load(std::memory_order_acquire)) {
+    static thread_local int s_depth = 0;
+    RecursionDepthGuard dg{s_depth};
+    if (s_depth > 8) {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_acq_rel)) {
+            logger::LogError("[GUI] Recursion depth exceeded in hkWglSwapBuffers; aborting loop.");
+        }
+        return TRUE;
+    }
+    if (s_depth > 1 || g_stopRequested.load(std::memory_order_acquire) ||
+        !g_oglHooked.load(std::memory_order_acquire)) {
         return g_origWglSwapBuffers(hdc);
     }
 
@@ -783,47 +1013,32 @@ BOOL WINAPI hkWglSwapBuffers(HDC hdc) {
 }
 
 bool TryInstallOpenGlHook() {
-    if (g_oglHooked) return true;
+    if (g_oglHooked.load(std::memory_order_acquire)) return true;
     HMODULE hGl = GetSystemModuleIfLoaded(L"opengl32.dll");
     if (!hGl) return false;
+
+    if (g_oglInstallAttempts >= kMaxHookInstallAttempts) return false;
+    uint64_t now = GetTickCount64();
+    if (g_oglLastAttemptMs != 0 && (now - g_oglLastAttemptMs) < kHookRetryCooldownMs) return false;
+    g_oglLastAttemptMs = now;
+    ++g_oglInstallAttempts;
 
     FARPROC proc = GetProcAddress(hGl, "wglSwapBuffers");
     if (!proc) return false;
 
-    uintptr_t targetAddr = reinterpret_cast<uintptr_t>(proc);
-    size_t stolen = 0;
-    if (!mem::ComputeStolenLength(targetAddr, 5, stolen)) return false;
-
-    uint8_t* cave = mem::AllocPersistentCaveNear(targetAddr, 128);
-    if (!cave) return false;
-
-    mem::EmitJmpAbs(cave, reinterpret_cast<uintptr_t>(&hkWglSwapBuffers));
-    uint8_t* tramp = cave + 16;
-    size_t written = 0;
-    if (!mem::BuildRelocatedTrampoline(targetAddr, stolen, tramp, 112, written)) return false;
-
-    g_wglSwapOrigBytes.resize(stolen);
-    std::memcpy(g_wglSwapOrigBytes.data(), reinterpret_cast<const void*>(targetAddr), stolen);
-    g_wglSwapTargetAddr = targetAddr;
-    g_origWglSwapBuffers = reinterpret_cast<PFN_wglSwapBuffers>(tramp);
-
-    std::vector<uint8_t> patch(stolen, 0x90);
-    int32_t rel = static_cast<int32_t>(
-        static_cast<intptr_t>(reinterpret_cast<uintptr_t>(cave)) - static_cast<intptr_t>(targetAddr + 5));
-    patch[0] = 0xE9;
-    std::memcpy(patch.data() + 1, &rel, 4);
-    if (!mem::SafeWrite(targetAddr, patch.data(), patch.size())) return false;
-
-    g_oglHooked = true;
-    logger::LogInfo("[GUI] OpenGL wglSwapBuffers hook installed.");
-    return true;
+    bool ok = InstallInlineHook(reinterpret_cast<uintptr_t>(proc),
+                                reinterpret_cast<void*>(&hkWglSwapBuffers),
+                                g_origWglSwapBuffers, g_wglSwapHook, "opengl32!wglSwapBuffers");
+    g_oglHooked.store(ok, std::memory_order_release);
+    if (ok) {
+        logger::LogInfo("[GUI] OpenGL wglSwapBuffers hook installed.");
+    }
+    return ok;
 }
 
-void UnhookOpenGl() {
-    if (g_oglHooked && g_wglSwapTargetAddr && !g_wglSwapOrigBytes.empty()) {
-        mem::SafeWrite(g_wglSwapTargetAddr, g_wglSwapOrigBytes.data(), g_wglSwapOrigBytes.size());
-    }
-    g_oglHooked = false;
+void UnhookOpenGl(bool forceRestore) {
+    g_oglHooked.store(false, std::memory_order_release);
+    RemoveInlineHook(g_wglSwapHook, forceRestore);
 }
 
 // ============================================================================
@@ -1093,7 +1308,9 @@ DWORD WINAPI GuiWorkerProc(LPVOID) {
             // Check popup fallback trigger
             bool wantPopup = (cfg.backend == BackendPref::Popup);
             if (!wantPopup && cfg.backend == BackendPref::Auto) {
-                bool anyApiHooked = g_dx11Hooked || g_dx9Hooked || g_oglHooked;
+                bool anyApiHooked = g_dx11Hooked.load(std::memory_order_acquire) ||
+                                    g_dx9Hooked.load(std::memory_order_acquire) ||
+                                    g_oglHooked.load(std::memory_order_acquire);
                 bool open = g_menuOpen.load(std::memory_order_acquire);
                 uint64_t openAt = g_menuOpenedAtMs.load(std::memory_order_acquire);
                 if (!anyApiHooked && (now - startMs >= 1500) && open) {
@@ -1106,9 +1323,9 @@ DWORD WINAPI GuiWorkerProc(LPVOID) {
             if (wantPopup) {
                 std::lock_guard<std::mutex> lock(g_guiMutex);
                 if (g_activeBackend.load(std::memory_order_relaxed) == static_cast<int>(ActiveBackend::None)) {
-                    UnhookDx11();
-                    UnhookDx9();
-                    UnhookOpenGl();
+                    UnhookDx11(false);
+                    UnhookDx9(false);
+                    UnhookOpenGl(false);
                     if (InitPopupWindow()) {
                         RunPopupLoop();
                         return 0;
@@ -1159,10 +1376,16 @@ void Shutdown() {
     }
 
     std::lock_guard<std::mutex> lock(g_guiMutex);
-    UnhookDx11();
-    UnhookDx9();
-    UnhookOpenGl();
+    UnhookDx11(true);
+    UnhookDx9(true);
+    UnhookOpenGl(true);
     DetachWndProc();
+    g_dx11InstallAttempts = 0;
+    g_dx11LastAttemptMs = 0;
+    g_dx9InstallAttempts = 0;
+    g_dx9LastAttemptMs = 0;
+    g_oglInstallAttempts = 0;
+    g_oglLastAttemptMs = 0;
 
     ActiveBackend b = static_cast<ActiveBackend>(g_activeBackend.load(std::memory_order_relaxed));
     if (g_uiReady.load(std::memory_order_relaxed)) {

@@ -376,6 +376,86 @@ ChainDll=sub\winmm_chain.dll
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $chainDir
     }
 
+    function Run-SteamCompatTest([string]$arch, [string]$vcvars) {
+        Write-Host "=== Step 3 ($arch): Running Steam overlay compatibility test (xinput1_3.dll) ==="
+        $compatDir = Join-Path $root "tests\run_steam_compat_$arch"
+        if (Test-Path -LiteralPath $compatDir) {
+            Remove-Item -Recurse -Force -LiteralPath $compatDir
+        }
+        New-Item -ItemType Directory -Path $compatDir -Force | Out-Null
+
+        $testSrc = Join-Path $root 'tests\test_game.cpp'
+        $testExe = Join-Path $compatDir 'test_game.exe'
+        $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /EHsc /MT `"$testSrc`" /Fe:`"$testExe`" /Fo`"$compatDir\\`""
+        cmd /c $cmd
+        if ($LASTEXITCODE -ne 0) { throw "Failed building steam-overlay-compat test_game.exe for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $compatDir 'test_game.obj'), (Join-Path $compatDir 'test_game.lib'), (Join-Path $compatDir 'test_game.exp')
+
+        Copy-Item -LiteralPath (Join-Path $root "dist\$arch\xinput1_3.dll") -Destination (Join-Path $compatDir 'xinput1_3.dll') -Force
+        @"
+[Loader]
+Enabled=1
+LogLevel=2
+EnableGui=1
+GuiBackend=dx11
+ShowGuiOnStartup=1
+"@ | Set-Content -LiteralPath (Join-Path $compatDir 'modloader.ini') -Encoding ASCII
+
+        & $testExe --steam-overlay-compat
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "--- modloader.log (steam-overlay-compat $arch) ---"
+            Get-Content -LiteralPath (Join-Path $compatDir 'modloader.log') -ErrorAction SilentlyContinue | Write-Host
+            throw "test_game.exe --steam-overlay-compat failed for $arch (exit code $LASTEXITCODE)"
+        }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $compatDir
+    }
+
+    function Run-CrashOverflowTest([string]$arch, [string]$vcvars) {
+        Write-Host "=== Step 3 ($arch): Running crash-logger stack overflow test (xinput1_3.dll) ==="
+        $ovDir = Join-Path $root "tests\run_crash_overflow_$arch"
+        if (Test-Path -LiteralPath $ovDir) {
+            Remove-Item -Recurse -Force -LiteralPath $ovDir
+        }
+        New-Item -ItemType Directory -Path $ovDir -Force | Out-Null
+
+        $testSrc = Join-Path $root 'tests\test_game.cpp'
+        $testExe = Join-Path $ovDir 'test_game.exe'
+        $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /EHsc /MT `"$testSrc`" /Fe:`"$testExe`" /Fo`"$ovDir\\`""
+        cmd /c $cmd
+        if ($LASTEXITCODE -ne 0) { throw "Failed building crash-overflow test_game.exe for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ovDir 'test_game.obj'), (Join-Path $ovDir 'test_game.lib'), (Join-Path $ovDir 'test_game.exp')
+
+        Copy-Item -LiteralPath (Join-Path $root "dist\$arch\xinput1_3.dll") -Destination (Join-Path $ovDir 'xinput1_3.dll') -Force
+        @"
+[Loader]
+Enabled=1
+LogLevel=1
+EnableGui=0
+InstallCrashLogger=1
+"@ | Set-Content -LiteralPath (Join-Path $ovDir 'modloader.ini') -Encoding ASCII
+
+        & $testExe --crash-overflow-test
+        $ovExit = $LASTEXITCODE
+        $ovLogPath = Join-Path $ovDir 'modloader.log'
+        $ovLog = Get-Content -LiteralPath $ovLogPath -Raw -ErrorAction SilentlyContinue
+        if ($ovExit -eq 0 -or -not $ovLog) {
+            throw "crash-overflow-test ($arch) did not crash as expected (exit=$ovExit)"
+        }
+        $required = @('EXCEPTION_STACK_OVERFLOW', 'Stack: base=', 'Stack scan:')
+        if ($arch -eq 'x64') {
+            $required += @('Call stack', 'RECURSION:')
+        }
+        foreach ($needle in $required) {
+            if ($ovLog -notmatch [regex]::Escape($needle)) {
+                Write-Host "--- modloader.log (crash-overflow $arch) ---"
+                Write-Host $ovLog
+                throw "crash-overflow-test ($arch) log missing '$needle'"
+            }
+        }
+        Write-Host "  [PASS] Crash overflow test ($arch, exit=$ovExit) logged real stack trace."
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $ovDir
+    }
+
     if ($targetNames -contains 'version') {
         Run-ArchTest -arch 'x64' -vcvars $vcvars64
         Run-ArchTest -arch 'x86' -vcvars $vcvars86
@@ -385,6 +465,12 @@ ChainDll=sub\winmm_chain.dll
         Run-ProxySmokeTest -arch 'x86' -vcvars $vcvars86 -proxyName 'winmm' -flag '--proxy-smoke-winmm'
         Run-ChainSmokeTest -arch 'x64' -vcvars $vcvars64
         Run-ChainSmokeTest -arch 'x86' -vcvars $vcvars86
+    }
+    if ($targetNames -contains 'xinput1_3') {
+        Run-SteamCompatTest -arch 'x64' -vcvars $vcvars64
+        Run-SteamCompatTest -arch 'x86' -vcvars $vcvars86
+        Run-CrashOverflowTest -arch 'x64' -vcvars $vcvars64
+        Run-CrashOverflowTest -arch 'x86' -vcvars $vcvars86
     }
     if ($targetNames -contains 'xinput1_4') {
         Run-ProxySmokeTest -arch 'x64' -vcvars $vcvars64 -proxyName 'xinput1_4' -flag '--proxy-smoke-xinput'

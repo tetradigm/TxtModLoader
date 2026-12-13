@@ -16,6 +16,8 @@ bool g_initialized = false;
 bool g_consoleAllocated = false;
 bool g_consoleVisible = false;
 PVOID g_vehHandle = nullptr;
+LPTOP_LEVEL_EXCEPTION_FILTER g_prevUef = nullptr;
+bool g_uefInstalled = false;
 std::atomic<int> g_crashCount{0};
 
 std::wstring g_dllDir;
@@ -174,43 +176,188 @@ const char* ExceptionName(DWORD code) {
     }
 }
 
-LONG CALLBACK CrashContinueHandler(PEXCEPTION_POINTERS ep) {
-    static thread_local bool s_inHandler = false;
-    if (s_inHandler || !ep || !ep->ExceptionRecord) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code < 0x80000000u || code == 0x40010006u || code == 0x406D1388u) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    if (g_crashCount.fetch_add(1) >= 4) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
+// ---------------------------------------------------------------------------
+// Crash reporting
+//
+// The report is produced from a copy of the faulting CONTEXT, not from the
+// handler's own stack, so the log shows the real call chain instead of
+// "handler -> ntdll dispatcher" frames.  For EXCEPTION_STACK_OVERFLOW the
+// faulting thread has almost no stack left, so the work is handed to a
+// short-lived helper thread while the faulting thread blocks; its stack
+// memory remains valid and readable from the helper.
+// ---------------------------------------------------------------------------
+struct CrashRequest {
+    EXCEPTION_RECORD rec;
+    CONTEXT ctx;
+    DWORD tid;
+    uintptr_t stackLow;   // NT_TIB::StackLimit of the faulting thread/fiber
+    uintptr_t stackHigh;  // NT_TIB::StackBase
+};
 
-    s_inHandler = true;
-    struct Guard {
-        bool& b;
-        ~Guard() { b = false; }
-    } guard{s_inHandler};
+CrashRequest g_crashReq{};
+SRWLOCK g_crashReqLock = SRWLOCK_INIT;
 
+struct ModRange {
+    uintptr_t base;
+    uintptr_t end;
+};
+
+using PFN_K32EnumProcessModules = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD);
+struct K32ModuleInfo { LPVOID base; DWORD size; LPVOID entry; };
+using PFN_K32GetModuleInformation = BOOL(WINAPI*)(HANDLE, HMODULE, K32ModuleInfo*, DWORD);
+
+size_t CollectModuleRanges(ModRange* out, size_t cap) {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return 0;
+    auto fnEnum = reinterpret_cast<PFN_K32EnumProcessModules>(
+        reinterpret_cast<void*>(GetProcAddress(k32, "K32EnumProcessModules")));
+    auto fnInfo = reinterpret_cast<PFN_K32GetModuleInformation>(
+        reinterpret_cast<void*>(GetProcAddress(k32, "K32GetModuleInformation")));
+    if (!fnEnum || !fnInfo) return 0;
+
+    static HMODULE s_mods[1024];
+    DWORD needed = 0;
+    if (!fnEnum(GetCurrentProcess(), s_mods, sizeof(s_mods), &needed)) return 0;
+    size_t count = std::min<size_t>(needed / sizeof(HMODULE), 1024);
+    size_t n = 0;
+    for (size_t i = 0; i < count && n < cap; ++i) {
+        K32ModuleInfo mi{};
+        if (fnInfo(GetCurrentProcess(), s_mods[i], &mi, sizeof(mi)) && mi.base && mi.size) {
+            out[n].base = reinterpret_cast<uintptr_t>(mi.base);
+            out[n].end = out[n].base + mi.size;
+            ++n;
+        }
+    }
+    std::sort(out, out + n, [](const ModRange& a, const ModRange& b) { return a.base < b.base; });
+    return n;
+}
+
+bool InModules(const ModRange* mods, size_t n, uintptr_t v) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (v < mods[mid].base) hi = mid;
+        else if (v >= mods[mid].end) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+bool SafeCopy(void* dst, uintptr_t src, size_t len) {
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// True if the bytes immediately before `ra` decode as a CALL instruction,
+// i.e. `ra` is plausibly a return address.
+bool LooksLikeReturnAddress(uintptr_t ra) {
+    if (ra < 0x10000) return false;
+    uint8_t b[8] = {};
+    if (!SafeCopy(b, ra - 8, 8)) return false;
+    // b[8 - k] is the byte at ra - k
+    if (b[3] == 0xE8) return true;  // call rel32
+    for (int len = 2; len <= 7; ++len) {
+        const int p = 8 - len;
+        if (b[p] != 0xFF) continue;
+        const uint8_t modrm = b[p + 1];
+        if (((modrm >> 3) & 7) != 2) continue;  // FF /2 = call r/m
+        const int mod = modrm >> 6;
+        const int rm = modrm & 7;
+        int ilen = 2;
+        if (mod != 3 && rm == 4) ++ilen;  // SIB
+        if (mod == 1) ilen += 1;
+        else if (mod == 2) ilen += 4;
+        else if (mod == 0 && rm == 5) ilen += 4;  // [rip+disp32] / [disp32]
+        else if (mod == 0 && rm == 4 && p + 2 < 8 && (b[p + 2] & 7) == 5) ilen += 4;
+        if (ilen == len) return true;
+    }
+    return false;
+}
+
+#ifdef TML_X64
+// Unwinds the faulting thread from its CONTEXT using the PE unwind tables.
+size_t UnwindFromContext(const CONTEXT& start, uintptr_t stackLow, uintptr_t stackHigh,
+                         uintptr_t* out, size_t cap) {
+    CONTEXT ctx = start;
+    size_t n = 0;
+    __try {
+        while (n < cap && ctx.Rip) {
+            out[n++] = static_cast<uintptr_t>(ctx.Rip);
+            const DWORD64 prevSp = ctx.Rsp;
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
+            if (fn) {
+                PVOID handlerData = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx,
+                                 &handlerData, &establisher, nullptr);
+            } else {
+                // Leaf function or code without unwind info (hook stubs/caves)
+                ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
+                ctx.Rsp += 8;
+            }
+            if (ctx.Rsp <= prevSp && n > 1) break;  // no forward progress
+            if (ctx.Rsp < stackLow || ctx.Rsp >= stackHigh) break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+#endif
+
+#ifdef TML_X64
+// Finds the shortest repeating cycle in a frame list (infinite recursion).
+bool FindRecursionCycle(const uintptr_t* f, size_t n, size_t& outStart, size_t& outPeriod, size_t& outRepeats) {
+    for (size_t k = 0; k < std::min<size_t>(n, 96); ++k) {
+        for (size_t p = 1; p <= 48; ++p) {
+            if (k + 3 * p > n) break;
+            bool match = true;
+            for (size_t i = k; i < k + 2 * p; ++i) {
+                if (f[i] != f[i + p]) { match = false; break; }
+            }
+            if (!match) continue;
+            size_t i = k;
+            while (i + p < n && f[i] == f[i + p]) ++i;
+            outStart = k;
+            outPeriod = p;
+            outRepeats = (i - k) / p + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+void LogFrame(const char* label, size_t idx, uintptr_t addr) {
+    char fbuf[192] = {};
+    FormatAddressWithModule(reinterpret_cast<const void*>(addr), fbuf, sizeof(fbuf));
+    LogError("[CRASH]   %s[%u]: %s", label, static_cast<unsigned>(idx), fbuf);
+}
+#endif
+
+void WriteCrashReport(const CrashRequest& r) {
+    const DWORD code = r.rec.ExceptionCode;
     char addrStr[192] = {};
-    FormatAddressWithModule(ep->ExceptionRecord->ExceptionAddress, addrStr, sizeof(addrStr));
+    FormatAddressWithModule(r.rec.ExceptionAddress, addrStr, sizeof(addrStr));
     LogError("[CRASH] %s (0x%08lX) at %s | TID=%lu",
              ExceptionName(code),
              static_cast<unsigned long>(code),
              addrStr,
-             static_cast<unsigned long>(GetCurrentThreadId()));
+             static_cast<unsigned long>(r.tid));
 
     if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) &&
-        ep->ExceptionRecord->NumberParameters >= 2) {
-        ULONG_PTR rw = ep->ExceptionRecord->ExceptionInformation[0];
-        ULONG_PTR target = ep->ExceptionRecord->ExceptionInformation[1];
+        r.rec.NumberParameters >= 2) {
+        ULONG_PTR rw = r.rec.ExceptionInformation[0];
+        ULONG_PTR target = r.rec.ExceptionInformation[1];
         const char* op = (rw == 0) ? "READ" : (rw == 1 ? "WRITE" : (rw == 8 ? "DEP" : "OP"));
         LogError("[CRASH]   %s FaultAddr=0x%llX", op, static_cast<unsigned long long>(target));
     }
 
-    if (ep->ContextRecord) {
-        const CONTEXT* c = ep->ContextRecord;
+    {
+        const CONTEXT* c = &r.ctx;
 #ifdef TML_X64
         LogError("[CRASH]   RIP=%016llX RSP=%016llX RBP=%016llX RAX=%016llX RBX=%016llX RCX=%016llX RDX=%016llX",
                  static_cast<unsigned long long>(c->Rip),
@@ -241,12 +388,183 @@ LONG CALLBACK CrashContinueHandler(PEXCEPTION_POINTERS ep) {
 #endif
     }
 
-    void* frames[8] = {};
-    USHORT captured = RtlCaptureStackBackTrace(0, 8, frames, nullptr);
-    for (USHORT i = 0; i < captured; ++i) {
+#ifdef TML_X64
+    const uintptr_t sp = static_cast<uintptr_t>(r.ctx.Rsp);
+#else
+    const uintptr_t sp = static_cast<uintptr_t>(r.ctx.Esp);
+#endif
+    // Allow a little slack below StackLimit: after a guard-page hit SP can sit right on it.
+    const uintptr_t stackLow = (r.stackLow > 0x20000) ? r.stackLow - 0x10000 : r.stackLow;
+    const uintptr_t stackHigh = r.stackHigh;
+    const bool stackKnown = stackHigh > stackLow && sp >= stackLow && sp < stackHigh;
+    if (stackHigh > sp) {
+        LogError("[CRASH]   Stack: base=0x%llX limit=0x%llX SP=0x%llX used=%llu KB",
+                 static_cast<unsigned long long>(r.stackHigh),
+                 static_cast<unsigned long long>(r.stackLow),
+                 static_cast<unsigned long long>(sp),
+                 static_cast<unsigned long long>((stackHigh - sp) / 1024));
+    }
+
+    // 1) Structured unwind from the faulting context.
+#ifdef TML_X64
+    {
+        static uintptr_t s_frames[8192];
+        const size_t n = stackKnown
+            ? UnwindFromContext(r.ctx, stackLow, stackHigh, s_frames, 8192)
+            : UnwindFromContext(r.ctx, 0, ~static_cast<uintptr_t>(0), s_frames, 64);
+        LogError("[CRASH]   Call stack (%u frames unwound):", static_cast<unsigned>(n));
+        const size_t head = std::min<size_t>(n, 32);
+        for (size_t i = 0; i < head; ++i) LogFrame("frame", i, s_frames[i]);
+
+        size_t cs = 0, cp = 0, cr = 0;
+        if (FindRecursionCycle(s_frames, n, cs, cp, cr) && cr >= 3) {
+            LogError("[CRASH]   RECURSION: %u-frame cycle repeated %u times (from frame %u):",
+                     static_cast<unsigned>(cp), static_cast<unsigned>(cr), static_cast<unsigned>(cs));
+            for (size_t i = 0; i < cp; ++i) LogFrame("cycle", i, s_frames[cs + i]);
+        }
+        if (n > head) {
+            const size_t tailStart = std::max<size_t>(head, n - 16);
+            if (tailStart > head) {
+                LogError("[CRASH]   ... %u frames omitted ...", static_cast<unsigned>(tailStart - head));
+            }
+            for (size_t i = tailStart; i < n; ++i) LogFrame("frame", i, s_frames[i]);
+        }
+    }
+#endif
+
+    // 2) Raw stack scan: every value on the stack that looks like a return
+    //    address, ranked by frequency.  Works even when unwinding stops at
+    //    code without unwind info (hook trampolines, overlay stubs), and makes
+    //    the participants of a recursion loop obvious.
+    if (!stackKnown) return;
+    static ModRange s_mods[1024];
+    const size_t modCount = CollectModuleRanges(s_mods, 1024);
+    if (modCount == 0) return;
+
+    struct Hit { uintptr_t addr; uint32_t count; };
+    static Hit s_hits[2048];
+    std::memset(s_hits, 0, sizeof(s_hits));
+    size_t uniqueHits = 0;
+    uint64_t totalHits = 0;
+
+    constexpr uintptr_t kMaxScan = 16u * 1024u * 1024u;
+    const uintptr_t scanEnd = (stackHigh - sp > kMaxScan) ? (sp + kMaxScan) : stackHigh;
+    static uintptr_t s_chunk[512];
+    for (uintptr_t p = sp & ~(sizeof(uintptr_t) - 1); p < scanEnd; p += sizeof(s_chunk)) {
+        const size_t bytes = std::min<uintptr_t>(sizeof(s_chunk), scanEnd - p);
+        if (!SafeCopy(s_chunk, p, bytes)) continue;
+        for (size_t i = 0; i < bytes / sizeof(uintptr_t); ++i) {
+            const uintptr_t v = s_chunk[i];
+            if (!InModules(s_mods, modCount, v) || !LooksLikeReturnAddress(v)) continue;
+            ++totalHits;
+            size_t h = (v >> 2) * 2654435761u % 2048;
+            for (size_t probe = 0; probe < 2048; ++probe, h = (h + 1) % 2048) {
+                if (s_hits[h].addr == v) { ++s_hits[h].count; break; }
+                if (s_hits[h].addr == 0) {
+                    if (uniqueHits < 1536) { s_hits[h].addr = v; s_hits[h].count = 1; ++uniqueHits; }
+                    break;
+                }
+            }
+        }
+    }
+
+    Hit top[16] = {};
+    for (const Hit& h : s_hits) {
+        if (!h.addr) continue;
+        for (size_t i = 0; i < 16; ++i) {
+            if (h.count > top[i].count) {
+                for (size_t j = 15; j > i; --j) top[j] = top[j - 1];
+                top[i] = h;
+                break;
+            }
+        }
+    }
+    LogError("[CRASH]   Stack scan: %llu return-address candidates, %u unique. Most frequent:",
+             static_cast<unsigned long long>(totalHits), static_cast<unsigned>(uniqueHits));
+    for (size_t i = 0; i < 16 && top[i].addr; ++i) {
         char fbuf[192] = {};
-        FormatAddressWithModule(frames[i], fbuf, sizeof(fbuf));
-        LogError("[CRASH]   frame[%u]: %s", static_cast<unsigned>(i), fbuf);
+        FormatAddressWithModule(reinterpret_cast<const void*>(top[i].addr), fbuf, sizeof(fbuf));
+        LogError("[CRASH]   x%-6u %s", static_cast<unsigned>(top[i].count), fbuf);
+    }
+}
+
+DWORD WINAPI CrashReportThreadProc(LPVOID) {
+    WriteCrashReport(g_crashReq);
+    return 0;
+}
+
+void HandleCrashException(PEXCEPTION_POINTERS ep) {
+    static thread_local bool s_inHandler = false;
+    static thread_local const EXCEPTION_RECORD* t_lastRec = nullptr;
+    static thread_local DWORD t_lastCode = 0;
+    static thread_local const void* t_lastAddr = nullptr;
+
+    if (s_inHandler || !ep || !ep->ExceptionRecord || !ep->ContextRecord) {
+        return;
+    }
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code < 0x80000000u || code == 0x40010006u || code == 0x406D1388u) {
+        return;
+    }
+    if (ep->ExceptionRecord == t_lastRec &&
+        code == t_lastCode &&
+        ep->ExceptionRecord->ExceptionAddress == t_lastAddr) {
+        return;
+    }
+    if (g_crashCount.fetch_add(1) >= 4) {
+        return;
+    }
+    // Only one report at a time; if another thread is mid-report, skip.
+    if (!TryAcquireSRWLockExclusive(&g_crashReqLock)) {
+        return;
+    }
+
+    s_inHandler = true;
+    t_lastRec = ep->ExceptionRecord;
+    t_lastCode = code;
+    t_lastAddr = ep->ExceptionRecord->ExceptionAddress;
+
+    // Everything below uses static storage only: on a stack overflow the
+    // faulting thread has just a few KB of stack left.
+    g_crashReq.rec = *ep->ExceptionRecord;
+    g_crashReq.ctx = *ep->ContextRecord;
+    g_crashReq.tid = GetCurrentThreadId();
+    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    g_crashReq.stackLow = reinterpret_cast<uintptr_t>(tib->StackLimit);
+    g_crashReq.stackHigh = reinterpret_cast<uintptr_t>(tib->StackBase);
+
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        HANDLE hThread = CreateThread(nullptr, 256 * 1024, CrashReportThreadProc, nullptr, 0, nullptr);
+        if (hThread) {
+            // Bounded wait: if the helper cannot run (e.g. loader lock held by
+            // the faulting thread), let the crash proceed rather than hang.
+            const bool done = (WaitForSingleObject(hThread, 3000) == WAIT_OBJECT_0);
+            CloseHandle(hThread);
+            if (!done) {
+                // Helper may still be reading g_crashReq: keep the lock held.
+                s_inHandler = false;
+                return;
+            }
+        }
+        // If CreateThread failed on a stack overflow, do NOT call LogError (it
+        // uses a 4 KB stack buffer and would recursively fault on the guard page).
+    } else {
+        WriteCrashReport(g_crashReq);
+    }
+
+    s_inHandler = false;
+    ReleaseSRWLockExclusive(&g_crashReqLock);
+}
+
+LONG CALLBACK CrashContinueHandler(PEXCEPTION_POINTERS ep) {
+    HandleCrashException(ep);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI CrashUnhandledFilter(PEXCEPTION_POINTERS ep) {
+    HandleCrashException(ep);
+    if (g_prevUef) {
+        return g_prevUef(ep);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -365,9 +683,16 @@ void ToggleConsole() {
 }
 
 void InstallCrashHandler() {
+    const bool alreadyInstalled = (g_vehHandle != nullptr || g_uefInstalled);
     if (!g_vehHandle) {
         g_vehHandle = AddVectoredContinueHandler(1, CrashContinueHandler);
-        LogInfo("Crash logger: %s", g_vehHandle ? "INSTALLED" : "FAILED");
+    }
+    if (!g_uefInstalled) {
+        g_prevUef = SetUnhandledExceptionFilter(CrashUnhandledFilter);
+        g_uefInstalled = true;
+    }
+    if (!alreadyInstalled) {
+        LogInfo("Crash logger: %s", (g_vehHandle || g_uefInstalled) ? "INSTALLED" : "FAILED");
     }
 }
 
@@ -375,6 +700,14 @@ void UninstallCrashHandler() {
     if (g_vehHandle) {
         RemoveVectoredContinueHandler(g_vehHandle);
         g_vehHandle = nullptr;
+    }
+    if (g_uefInstalled) {
+        LPTOP_LEVEL_EXCEPTION_FILTER cur = SetUnhandledExceptionFilter(g_prevUef);
+        if (cur != CrashUnhandledFilter) {
+            SetUnhandledExceptionFilter(cur);
+        }
+        g_prevUef = nullptr;
+        g_uefInstalled = false;
     }
 }
 
