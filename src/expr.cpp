@@ -2641,9 +2641,9 @@ std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std:
 namespace {
 
 struct GenPin {
-    std::shared_ptr<std::atomic<int64_t>> counter;
+    std::shared_ptr<std::atomic<int32_t>> counter;
     GenPin() = default;
-    explicit GenPin(std::shared_ptr<std::atomic<int64_t>> c) : counter(std::move(c)) {
+    explicit GenPin(std::shared_ptr<std::atomic<int32_t>> c) : counter(std::move(c)) {
         if (counter) counter->fetch_add(1, std::memory_order_acq_rel);
     }
     ~GenPin() { Release(); }
@@ -2667,27 +2667,15 @@ struct GenPin {
 
 struct RetiredGeneration {
     uint64_t generation = 0;
-    std::shared_ptr<std::atomic<int64_t>> inFlight;
+    std::shared_ptr<std::atomic<int32_t>> inFlight;
     std::vector<std::shared_ptr<HookRuntime>> hooks;
 };
 
 std::mutex g_hooksMutex;
 std::vector<std::shared_ptr<HookRuntime>> g_activeHooks;
 uint64_t g_activeHookGen = 1;
-std::shared_ptr<std::atomic<int64_t>> g_activeGenInFlight = std::make_shared<std::atomic<int64_t>>(0);
+std::shared_ptr<std::atomic<int32_t>> g_activeGenInFlight = std::make_shared<std::atomic<int32_t>>(0);
 std::vector<RetiredGeneration> g_retiredGens;
-
-struct FastEnterPin {
-    std::atomic<int64_t>* counter = nullptr;
-    explicit FastEnterPin(std::atomic<int64_t>* c) : counter(c) {
-        if (counter) counter->fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~FastEnterPin() {
-        if (counter) counter->fetch_sub(1, std::memory_order_acq_rel);
-    }
-    FastEnterPin(const FastEnterPin&) = delete;
-    FastEnterPin& operator=(const FastEnterPin&) = delete;
-};
 
 struct ShadowFrame {
     std::shared_ptr<HookRuntime> rt;
@@ -2970,13 +2958,13 @@ bool TryEmitNativeFilterStub(
         }
     }
 
-    // Pass path: popfq; push rax; mov rax, rt; jmp TML_HookEnterThunk
+    // Pass path: popfq; push rax; mov rax, &rt->thunkAbi; jmp TML_HookEnterThunk
     if (p + 26 > maxBytes) return false;
     buf[p++] = 0x9D; // popfq
     buf[p++] = 0x50; // push rax
     buf[p++] = 0x48;
     buf[p++] = 0xB8;
-    if (!emitU64(reinterpret_cast<uintptr_t>(rt))) return false;
+    if (!emitU64(reinterpret_cast<uintptr_t>(&rt->thunkAbi))) return false;
     mem::EmitJmpAbs(buf + p, reinterpret_cast<uintptr_t>(&TML_HookEnterThunk));
     p += 14;
 
@@ -3014,7 +3002,8 @@ bool InstallHookRuntime(const std::shared_ptr<HookRuntime>& rt, std::string& out
         std::lock_guard<std::mutex> lock(g_hooksMutex);
         rt->generation = g_activeHookGen;
         rt->genInFlight = g_activeGenInFlight;
-        rt->genInFlightRaw = g_activeGenInFlight.get();
+        rt->thunkAbi.rt = rt.get();
+        rt->thunkAbi.inFlight = g_activeGenInFlight.get();
     }
 
     if (rt->isCallSite) {
@@ -3049,15 +3038,15 @@ bool InstallHookRuntime(const std::shared_ptr<HookRuntime>& rt, std::string& out
 #ifdef TML_X64
             cave[p++] = 0x50; // push rax
             cave[p++] = 0x48; cave[p++] = 0xB8;
-            uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt.get());
-            std::memcpy(cave + p, &rtPtr, 8); p += 8;
+            uintptr_t abiPtr = reinterpret_cast<uintptr_t>(&rt->thunkAbi);
+            std::memcpy(cave + p, &abiPtr, 8); p += 8;
             mem::EmitJmpAbs(cave + p, reinterpret_cast<uintptr_t>(&TML_HookEnterThunk));
             p += 14;
 #else
             cave[p++] = 0x50; // push eax
             cave[p++] = 0xB8;
-            uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt.get());
-            std::memcpy(cave + p, &rtPtr, 4); p += 4;
+            uintptr_t abiPtr = reinterpret_cast<uintptr_t>(&rt->thunkAbi);
+            std::memcpy(cave + p, &abiPtr, 4); p += 4;
             mem::EmitJmpAbs(cave + p, reinterpret_cast<uintptr_t>(&TML_HookEnterThunk));
             p += 5;
 #endif
@@ -3111,15 +3100,15 @@ bool InstallHookRuntime(const std::shared_ptr<HookRuntime>& rt, std::string& out
 #ifdef TML_X64
             cave[p++] = 0x50;
             cave[p++] = 0x48; cave[p++] = 0xB8;
-            uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt.get());
-            std::memcpy(cave + p, &rtPtr, 8); p += 8;
+            uintptr_t abiPtr = reinterpret_cast<uintptr_t>(&rt->thunkAbi);
+            std::memcpy(cave + p, &abiPtr, 8); p += 8;
             mem::EmitJmpAbs(cave + p, reinterpret_cast<uintptr_t>(&TML_HookEnterThunk));
             p += 14;
 #else
             cave[p++] = 0x50;
             cave[p++] = 0xB8;
-            uintptr_t rtPtr = reinterpret_cast<uintptr_t>(rt.get());
-            std::memcpy(cave + p, &rtPtr, 4); p += 4;
+            uintptr_t abiPtr = reinterpret_cast<uintptr_t>(&rt->thunkAbi);
+            std::memcpy(cave + p, &abiPtr, 4); p += 4;
             mem::EmitJmpAbs(cave + p, reinterpret_cast<uintptr_t>(&TML_HookEnterThunk));
             p += 5;
 #endif
@@ -3150,7 +3139,7 @@ void DeactivateAllHooks() {
     g_retiredGens.push_back(std::move(rg));
 
     g_activeHookGen = mem::AdvanceCaveGeneration();
-    g_activeGenInFlight = std::make_shared<std::atomic<int64_t>>(0);
+    g_activeGenInFlight = std::make_shared<std::atomic<int32_t>>(0);
 }
 
 void TryReclaimRetiredHooks(uint32_t maxWaitMs) {
@@ -3167,7 +3156,7 @@ void TryReclaimRetiredHooks(uint32_t maxWaitMs) {
     for (auto& rg : candidates) {
         bool drained = false;
         while (true) {
-            int64_t inflight = rg.inFlight ? rg.inFlight->load(std::memory_order_acquire) : 0;
+            int32_t inflight = rg.inFlight ? rg.inFlight->load(std::memory_order_acquire) : 0;
             if (inflight <= 0) {
                 drained = true;
                 break;
@@ -3185,12 +3174,12 @@ void TryReclaimRetiredHooks(uint32_t maxWaitMs) {
             if (thunkEnd > thunkStart) {
                 ranges.push_back(mem::AddressRange{thunkStart, thunkEnd});
             }
-            bool busy = mem::AreAnyThreadsInRanges(ranges);
+            bool busy = mem::AreAnyThreadsInRanges(ranges, rg.inFlight.get());
             while (busy && maxWaitMs > 0 && (GetTickCount64() - startMs) < maxWaitMs) {
                 SwitchToThread();
-                busy = mem::AreAnyThreadsInRanges(ranges);
+                busy = mem::AreAnyThreadsInRanges(ranges, rg.inFlight.get());
             }
-            if (busy || (rg.inFlight && rg.inFlight->load(std::memory_order_acquire) > 0)) {
+            if (busy) {
                 drained = false;
             }
         }
@@ -3234,10 +3223,10 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
     using namespace tml::vm;
     if (!rt || !ctx) return;
     LastErrorGuard lastErrGuard;
-    FastEnterPin enterPin(rt->genInFlightRaw);
+    const uintptr_t fallbackTarget = rt->trampolineVa ? rt->trampolineVa : rt->hookAddr;
 
     if (!rt->active.load(std::memory_order_acquire) || !rt->liveEnabled.load(std::memory_order_acquire)) {
-        ctx->target = static_cast<decltype(ctx->target)>(rt->trampolineVa);
+        ctx->target = static_cast<decltype(ctx->target)>(fallbackTarget);
         return;
     }
 
@@ -3266,7 +3255,7 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
 
     if (!rt->hasNativeFilter && !rt->filterExpr.empty()) {
         if (!EvalExpr(rt->filterExpr, env).AsBool()) {
-            ctx->target = static_cast<decltype(ctx->target)>(rt->trampolineVa);
+            ctx->target = static_cast<decltype(ctx->target)>(fallbackTarget);
             return;
         }
     }
@@ -3306,7 +3295,7 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
                 }
             }
         }
-        ctx->target = static_cast<decltype(ctx->target)>(rt->trampolineVa);
+        ctx->target = static_cast<decltype(ctx->target)>(fallbackTarget);
         return;
     }
 
@@ -3316,6 +3305,9 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
 
     if (env.returnedEarly) {
         // ctx->target & ctx->rsp/esp already updated by return_val / freturn_val / dreturn_val
+        if (ctx->target == 0) {
+            ctx->target = static_cast<decltype(ctx->target)>(fallbackTarget);
+        }
         return;
     }
     if (env.customJumpTarget != 0) {
@@ -3323,7 +3315,8 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
         return;
     }
     if (env.skippedOriginal) {
-        ctx->target = static_cast<decltype(ctx->target)>(rt->resumeVa);
+        const uintptr_t skipTarget = rt->resumeVa ? rt->resumeVa : fallbackTarget;
+        ctx->target = static_cast<decltype(ctx->target)>(skipTarget);
         return;
     }
 
@@ -3361,7 +3354,7 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
         }
     }
 
-    ctx->target = static_cast<decltype(ctx->target)>(rt->trampolineVa);
+    ctx->target = static_cast<decltype(ctx->target)>(fallbackTarget);
 }
 
 #ifdef TML_X64

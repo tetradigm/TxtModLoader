@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 namespace tml::vm {
@@ -221,6 +222,23 @@ Value EvalExpr(const CompiledExpr& expr, ExecEnv& env);
 void ExecProgram(const Program& prog, ExecEnv& env);
 
 // Hook runtime descriptor used by TML_HookEnterThunk / TML_HookLeaveThunk
+struct HookRuntime;
+
+struct HookThunkAbi {
+    HookRuntime* rt = nullptr;
+    std::atomic<int32_t>* inFlight = nullptr;
+};
+static_assert(std::is_standard_layout_v<HookThunkAbi>, "HookThunkAbi must be standard layout");
+static_assert(sizeof(std::atomic<int32_t>) == 4 && std::atomic<int32_t>::is_always_lock_free,
+              "std::atomic<int32_t> must be 4-byte lock-free");
+#ifdef TML_X64
+static_assert(offsetof(HookThunkAbi, rt) == 0x00, "HookThunkAbi x64 rt offset");
+static_assert(offsetof(HookThunkAbi, inFlight) == 0x08, "HookThunkAbi x64 inFlight offset");
+#else
+static_assert(offsetof(HookThunkAbi, rt) == 0x00, "HookThunkAbi x86 rt offset");
+static_assert(offsetof(HookThunkAbi, inFlight) == 0x04, "HookThunkAbi x86 inFlight offset");
+#endif
+
 struct HookRuntime : public std::enable_shared_from_this<HookRuntime> {
     std::atomic<bool> active{true};
     std::atomic<bool> liveEnabled{true};
@@ -230,8 +248,8 @@ struct HookRuntime : public std::enable_shared_from_this<HookRuntime> {
     std::string name;
 
     uint64_t generation = 0;
-    std::shared_ptr<std::atomic<int64_t>> genInFlight;
-    std::atomic<int64_t>* genInFlightRaw = nullptr;
+    HookThunkAbi thunkAbi{};
+    std::shared_ptr<std::atomic<int32_t>> genInFlight;
 
     uintptr_t hookAddr = 0;
     size_t stolenLen = 0;

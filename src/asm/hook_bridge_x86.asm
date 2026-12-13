@@ -12,7 +12,7 @@ EXTERN DispatchHookLeave:PROC
 PUBLIC TML_HookEnterThunk
 TML_HookEnterThunk PROC
     ; Entry from cave stub:
-    ;   EAX = HookRuntime*
+    ;   EAX = HookThunkAbi* ([EAX+0] = HookRuntime*, [EAX+4] = int32_t* inFlight)
     ;   [ESP] = original EAX
     ;   ESP + 4 = original ESP at hook site
     pushfd
@@ -50,12 +50,16 @@ TML_HookEnterThunk PROC
     movups xmmword ptr [esp + 0A0h], xmm6
     movups xmmword ptr [esp + 0B0h], xmm7
 
+    mov esi, [eax + 04h]
+    lock inc dword ptr [esi]
+    mov ecx, [eax + 00h]
     mov ebx, esp
     push ebx
-    push eax
+    push ecx
     call DispatchHookEnter
     add esp, 8
     mov esp, ebx
+    lock dec dword ptr [esi]
 
     mov eax, [esp + 24h]
     mov ebx, [esp + 1Ch]

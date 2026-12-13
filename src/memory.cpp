@@ -778,7 +778,8 @@ bool ExecuteQuiesced(
     size_t rangeCount,
     const PatchWriteOp* ops,
     size_t opCount,
-    int maxAttempts) {
+    int maxAttempts,
+    const std::atomic<int32_t>* inFlightCounter = nullptr) {
     std::lock_guard<std::mutex> qlock(g_quiesceMutex);
     LastErrorGuard lastErrGuard;
     const DWORD selfPid = GetCurrentProcessId();
@@ -786,8 +787,8 @@ bool ExecuteQuiesced(
     const HANDLE hProc = GetCurrentProcess();
 
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-        DWORD tids[512];
-        size_t tidCount = 0;
+        std::vector<DWORD> tids;
+        tids.reserve(64);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             THREADENTRY32 te{};
@@ -796,9 +797,8 @@ bool ExecuteQuiesced(
                 do {
                     if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
                         te.th32OwnerProcessID == selfPid &&
-                        te.th32ThreadID != selfTid &&
-                        tidCount < 512) {
-                        tids[tidCount++] = te.th32ThreadID;
+                        te.th32ThreadID != selfTid) {
+                        tids.push_back(te.th32ThreadID);
                     }
                     te.dwSize = sizeof(te);
                 } while (Thread32Next(snap, &te));
@@ -806,13 +806,13 @@ bool ExecuteQuiesced(
             CloseHandle(snap);
         }
 
-        HANDLE suspended[512];
-        size_t suspCount = 0;
-        for (size_t i = 0; i < tidCount; ++i) {
-            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tids[i]);
+        std::vector<HANDLE> suspended;
+        suspended.reserve(tids.size());
+        for (DWORD tid : tids) {
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | SYNCHRONIZE, FALSE, tid);
             if (h) {
                 if (SuspendThread(h) != static_cast<DWORD>(-1)) {
-                    suspended[suspCount++] = h;
+                    suspended.push_back(h);
                 } else {
                     CloseHandle(h);
                 }
@@ -820,25 +820,34 @@ bool ExecuteQuiesced(
         }
 
         bool conflict = false;
-        if (rangeCount > 0 && forbiddenRanges) {
-            for (size_t i = 0; i < suspCount; ++i) {
+        if ((rangeCount > 0 && forbiddenRanges) || inFlightCounter != nullptr) {
+            for (HANDLE h : suspended) {
                 CONTEXT ctx{};
                 ctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(suspended[i], &ctx)) {
+                if (GetThreadContext(h, &ctx)) {
+                    if (rangeCount > 0 && forbiddenRanges) {
 #ifdef TML_X64
-                    uintptr_t ip = static_cast<uintptr_t>(ctx.Rip);
+                        uintptr_t ip = static_cast<uintptr_t>(ctx.Rip);
 #else
-                    uintptr_t ip = static_cast<uintptr_t>(ctx.Eip);
+                        uintptr_t ip = static_cast<uintptr_t>(ctx.Eip);
 #endif
-                    for (size_t r = 0; r < rangeCount; ++r) {
-                        if (ip >= forbiddenRanges[r].start && ip < forbiddenRanges[r].end) {
-                            conflict = true;
-                            break;
+                        for (size_t r = 0; r < rangeCount; ++r) {
+                            if (ip >= forbiddenRanges[r].start && ip < forbiddenRanges[r].end) {
+                                conflict = true;
+                                break;
+                            }
                         }
+                        if (conflict) break;
                     }
-                    if (conflict) break;
+                } else if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
+                    conflict = true;
+                    break;
                 }
             }
+        }
+
+        if (!conflict && inFlightCounter && inFlightCounter->load(std::memory_order_acquire) > 0) {
+            conflict = true;
         }
 
         if (!conflict) {
@@ -853,16 +862,16 @@ bool ExecuteQuiesced(
                     FlushInstructionCache(hProc, reinterpret_cast<LPCVOID>(op.addr), op.len);
                 }
             }
-            for (size_t i = 0; i < suspCount; ++i) {
-                ResumeThread(suspended[i]);
-                CloseHandle(suspended[i]);
+            for (HANDLE h : suspended) {
+                ResumeThread(h);
+                CloseHandle(h);
             }
             return true;
         }
 
-        for (size_t i = 0; i < suspCount; ++i) {
-            ResumeThread(suspended[i]);
-            CloseHandle(suspended[i]);
+        for (HANDLE h : suspended) {
+            ResumeThread(h);
+            CloseHandle(h);
         }
         if (attempt + 1 < maxAttempts) {
             if (attempt < 8) SwitchToThread();
@@ -1053,9 +1062,17 @@ size_t GetCommittedModCaveBytes() {
     return total;
 }
 
-bool AreAnyThreadsInRanges(const std::vector<AddressRange>& ranges) {
-    if (ranges.empty()) return false;
-    return !ExecuteQuiesced(ranges.data(), ranges.size(), nullptr, 0, 1);
+bool AreAnyThreadsInRanges(
+    const std::vector<AddressRange>& ranges,
+    const std::atomic<int32_t>* inFlightCounter) {
+    if (ranges.empty() && !inFlightCounter) return false;
+    return !ExecuteQuiesced(
+        ranges.empty() ? nullptr : ranges.data(),
+        ranges.size(),
+        nullptr,
+        0,
+        1,
+        inFlightCounter);
 }
 
 void EmitJmpAbs(uint8_t* buf, uintptr_t target) {
@@ -1273,7 +1290,7 @@ bool ApplyPatchBytes(uintptr_t addr, const uint8_t* data, size_t len, const std:
 
     AddressRange range{addr, addr + len};
     PatchWriteOp op{addr, data, len};
-    if (!ExecuteQuiesced(&range, 1, &op, 1, 64)) {
+    if (!ExecuteQuiesced(&range, 1, &op, 1, 256)) {
         if (!SafeWrite(addr, data, len)) {
             return false;
         }
@@ -1310,9 +1327,11 @@ bool CommitPatchBatch() {
 
     bool allOk = true;
     if (!ExecuteQuiesced(ranges.data(), ranges.size(), ops.data(), ops.size(), 64)) {
-        for (const auto& item : batch) {
-            if (!SafeWrite(item.rec.addr, item.newBytes.data(), item.newBytes.size())) {
-                allOk = false;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (!ExecuteQuiesced(&ranges[i], 1, &ops[i], 1, 256)) {
+                if (!SafeWrite(batch[i].rec.addr, batch[i].newBytes.data(), batch[i].newBytes.size())) {
+                    allOk = false;
+                }
             }
         }
     }
@@ -1328,7 +1347,7 @@ bool WritePatchBytesDirect(uintptr_t addr, const uint8_t* data, size_t len) {
     if (addr == 0 || !data || len == 0 || !IsReadable(addr, len)) return false;
     AddressRange range{addr, addr + len};
     PatchWriteOp op{addr, data, len};
-    if (!ExecuteQuiesced(&range, 1, &op, 1, 64)) {
+    if (!ExecuteQuiesced(&range, 1, &op, 1, 256)) {
         return SafeWrite(addr, data, len);
     }
     return true;
@@ -1383,10 +1402,12 @@ void RevertAllPatches() {
     }
 
     if (!ops.empty() && !ExecuteQuiesced(ranges.data(), ranges.size(), ops.data(), ops.size(), 64)) {
-        for (auto it = toRevert.rbegin(); it != toRevert.rend(); ++it) {
-            if (!SafeWrite(it->addr, it->origBytes.data(), it->origBytes.size())) {
-                logger::LogWarn("Failed reverting patch '%s' at 0x%llX",
-                                it->label.c_str(), static_cast<unsigned long long>(it->addr));
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (!ExecuteQuiesced(&ranges[i], 1, &ops[i], 1, 256)) {
+                if (!SafeWrite(ops[i].addr, ops[i].data, ops[i].len)) {
+                    logger::LogWarn("Failed reverting patch at 0x%llX",
+                                    static_cast<unsigned long long>(ops[i].addr));
+                }
             }
         }
     }

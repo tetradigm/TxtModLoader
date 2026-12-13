@@ -1180,8 +1180,8 @@ int main(int argc, char** argv) {
         std::atomic<bool> stopHammer{false};
         std::atomic<uint64_t> stressCalls{0};
         std::atomic<uint64_t> stressErrors{0};
-        std::thread hammer([&]() {
-            uint32_t k = 1;
+        auto hammerFn = [&](uint32_t seed) {
+            uint32_t k = seed;
             while (!stopHammer.load(std::memory_order_acquire)) {
                 uint32_t got = Test_StressTarget(k);
                 if (got != k + 1u && got != k + 3u) {
@@ -1190,7 +1190,9 @@ int main(int argc, char** argv) {
                 stressCalls.fetch_add(1, std::memory_order_relaxed);
                 ++k;
             }
-        });
+        };
+        std::thread hammer1(hammerFn, 1u);
+        std::thread hammer2(hammerFn, 0x100000u);
 
         constexpr size_t kReloadCount = 500;
         for (size_t r = 1; r <= kReloadCount; ++r) {
@@ -1200,7 +1202,8 @@ int main(int argc, char** argv) {
         }
 
         stopHammer.store(true, std::memory_order_release);
-        hammer.join();
+        hammer1.join();
+        hammer2.join();
 
         if (stressCalls.load() <= 1000 || stressErrors.load() != 0) {
             std::fprintf(stderr, "[BUG-2] stressCalls=%llu stressErrors=%llu\n",

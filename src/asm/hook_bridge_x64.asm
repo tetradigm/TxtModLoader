@@ -9,7 +9,7 @@ EXTERN DispatchHookLeave:PROC
 PUBLIC TML_HookEnterThunk
 TML_HookEnterThunk PROC
     ; Entry from cave stub:
-    ;   RAX = HookRuntime*
+    ;   RAX = HookThunkAbi* ([RAX+0] = HookRuntime*, [RAX+8] = int32_t* inFlight)
     ;   [RSP] = original RAX
     ;   RSP + 8 = original RSP at hook site
     pushfq
@@ -60,13 +60,16 @@ TML_HookEnterThunk PROC
     movups xmmword ptr [rsp + 170h], xmm14
     movups xmmword ptr [rsp + 180h], xmm15
 
-    mov rcx, rax
+    mov r12, [rax + 08h]
+    lock inc dword ptr [r12]
+    mov rcx, [rax + 00h]
     mov rdx, rsp
     mov rbx, rsp
     and rsp, -16
     sub rsp, 20h
     call DispatchHookEnter
     mov rsp, rbx
+    lock dec dword ptr [r12]
 
     ; Store jump target at [new_rsp - 8] so all registers can be restored before jumping.
     mov rax, [rsp + 88h]

@@ -2,6 +2,7 @@
 
 #include "common.h"
 
+#include <atomic>
 #include <functional>
 #include <unordered_map>
 
@@ -85,7 +86,9 @@ uint64_t AdvanceCaveGeneration();
 std::vector<AddressRange> GetCaveRangesForGeneration(uint64_t gen);
 void ReclaimCaveGeneration(uint64_t gen);
 size_t GetCommittedModCaveBytes();
-bool AreAnyThreadsInRanges(const std::vector<AddressRange>& ranges);
+bool AreAnyThreadsInRanges(
+    const std::vector<AddressRange>& ranges,
+    const std::atomic<int32_t>* inFlightCounter = nullptr);
 void EmitJmpAbs(uint8_t* buf, uintptr_t target);
 bool EmitJmpRel32(uint8_t* buf, uintptr_t fromVa, uintptr_t toVa);
 
