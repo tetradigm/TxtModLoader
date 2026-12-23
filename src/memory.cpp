@@ -293,6 +293,10 @@ void LogByteMismatch(const char* label, uintptr_t addr, const std::vector<AobByt
                      actStr.c_str());
 }
 
+bool IsModuleLoaded(const std::string& modName) {
+    return FindModuleByName(modName) != nullptr;
+}
+
 bool GetModuleRange(const std::string& modName, uintptr_t& outBase, size_t& outSize) {
     HMODULE mod = FindModuleByName(modName);
     const uint8_t* base = nullptr;
@@ -1653,7 +1657,7 @@ bool ResolveAddressExpression(
                 std::string procStr = Unquote(args[1]);
                 HMODULE hMod = FindModuleByName(modStr);
                 if (!hMod) {
-                    hMod = LoadLibraryW(Utf8ToWide(modStr).c_str());
+                    hMod = LoadLibraryExW(Utf8ToWide(modStr).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
                 }
                 if (!hMod) {
                     outError = "failed loading module for export(): " + modStr;
@@ -1756,6 +1760,79 @@ bool ResolveAddressExpression(
 
     outError = "unrecognized address expression: '" + expr + "'";
     return false;
+}
+
+void ExtractReferencedModules(
+    const std::string& expr,
+    std::vector<std::string>& outModules,
+    std::vector<std::string>& outSymRefs) {
+    std::string s = Trim(expr);
+    if (s.empty()) return;
+
+    auto addMod = [&](const std::string& raw) {
+        std::string m = Trim(Unquote(raw));
+        if (m.empty() || EqualsIgnoreCase(m, "exe") || EqualsIgnoreCase(m, "main")) return;
+        for (const auto& existing : outModules) {
+            if (EqualsIgnoreCase(existing, m)) return;
+        }
+        outModules.push_back(std::move(m));
+    };
+    auto addSym = [&](const std::string& raw) {
+        std::string sym = ToLowerAscii(Trim(raw));
+        if (sym.empty()) return;
+        for (const auto& existing : outSymRefs) {
+            if (existing == sym) return;
+        }
+        outSymRefs.push_back(std::move(sym));
+    };
+
+    size_t opPos = 0;
+    char opCh = 0;
+    if (FindTopLevelPlusMinus(s, opPos, opCh)) {
+        ExtractReferencedModules(s.substr(0, opPos), outModules, outSymRefs);
+        return;
+    }
+
+    if (s[0] == '@') {
+        addSym(s.substr(1));
+        return;
+    }
+
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        addMod(s);
+        return;
+    }
+
+    if (s.back() == ')') {
+        size_t lp = s.find('(');
+        if (lp != std::string::npos) {
+            std::string fn = ToLowerAscii(Trim(s.substr(0, lp)));
+            std::string inner = s.substr(lp + 1, s.size() - lp - 2);
+            auto args = SplitArgsTopLevel(inner);
+            if (fn == "rva" && args.size() == 2) {
+                addMod(args[0]);
+            } else if (fn == "export" && args.size() == 2) {
+                addMod(args[0]);
+            } else if (fn == "aob" && !args.empty()) {
+                for (size_t i = 1; i < args.size(); ++i) {
+                    const std::string& a = args[i];
+                    size_t eq = a.find('=');
+                    if (eq != std::string::npos) {
+                        std::string k = ToLowerAscii(Trim(a.substr(0, eq)));
+                        std::string v = Trim(a.substr(eq + 1));
+                        if (k == "module" || k == "mod") {
+                            addMod(v);
+                        }
+                    } else if (i == 1) {
+                        int64_t n = 0;
+                        if (!ParseInt64(a, n)) {
+                            addMod(a);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace tml::mem

@@ -1,7 +1,9 @@
 #include "mod_manager.h"
 #include "assembler.h"
+#include "audio_engine.h"
 #include "expr.h"
 #include "file_redirect.h"
+#include "fs_utils.h"
 #include "gui_overlay.h"
 #include "logger.h"
 #include "memory.h"
@@ -89,8 +91,65 @@ struct ModFileSnapshot {
 HMODULE g_selfModule = nullptr;
 HANDLE g_workerThread = nullptr;
 HANDLE g_reloadEvent = nullptr;
+std::atomic<HANDLE> g_wakeEvent{nullptr};
 std::atomic<bool> g_stopRequested{false};
 std::atomic<bool> g_reloadRequested{false};
+std::atomic<bool> g_loaderActivated{false};
+std::atomic<uint64_t> g_dllLoadSeq{0};
+std::atomic<bool> g_hasDeferredWork{false};
+
+std::mutex g_dllNotifMutex;
+PVOID g_dllNotifCookie = nullptr;
+using PLDR_DLL_NOTIFICATION_FUNCTION = VOID(NTAPI*)(ULONG NotificationReason, LPCVOID NotificationData, PVOID Context);
+using PFN_LdrRegisterDllNotification = LONG(NTAPI*)(ULONG Flags, PLDR_DLL_NOTIFICATION_FUNCTION NotificationFunction, PVOID Context, PVOID* Cookie);
+using PFN_LdrUnregisterDllNotification = LONG(NTAPI*)(PVOID Cookie);
+constexpr ULONG kLdrDllNotificationReasonLoaded = 1;
+PFN_LdrUnregisterDllNotification g_pfnLdrUnregisterDllNotification = nullptr;
+
+// Strictly Loader-Lock-safe callback: zero locks, zero allocations, zero logging, zero loader calls.
+VOID NTAPI DllNotificationCallback(ULONG reason, LPCVOID /*data*/, PVOID /*context*/) {
+    if (reason == kLdrDllNotificationReasonLoaded) {
+        g_dllLoadSeq.fetch_add(1, std::memory_order_release);
+        if (g_hasDeferredWork.load(std::memory_order_acquire)) {
+            HANDLE ev = g_wakeEvent.load(std::memory_order_acquire);
+            if (ev) {
+                SetEvent(ev);
+            }
+        }
+    }
+}
+
+void RegisterDllNotification() {
+    std::lock_guard<std::mutex> lock(g_dllNotifMutex);
+    if (g_dllNotifCookie) return;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return;
+    auto regFn = reinterpret_cast<PFN_LdrRegisterDllNotification>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrRegisterDllNotification")));
+    auto unregFn = reinterpret_cast<PFN_LdrUnregisterDllNotification>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrUnregisterDllNotification")));
+    if (!regFn || !unregFn) return;
+    PVOID cookie = nullptr;
+    if (regFn(0, DllNotificationCallback, nullptr, &cookie) == 0 && cookie) {
+        g_pfnLdrUnregisterDllNotification = unregFn;
+        g_dllNotifCookie = cookie;
+    }
+}
+
+void UnregisterDllNotification() {
+    PVOID cookie = nullptr;
+    PFN_LdrUnregisterDllNotification unregFn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_dllNotifMutex);
+        cookie = g_dllNotifCookie;
+        unregFn = g_pfnLdrUnregisterDllNotification;
+        g_dllNotifCookie = nullptr;
+        g_pfnLdrUnregisterDllNotification = nullptr;
+    }
+    if (cookie && unregFn) {
+        unregFn(cookie);
+    }
+}
 
 struct NamedDataBlock {
     uintptr_t addr = 0;
@@ -112,11 +171,32 @@ vm::VarStore g_vars;
 std::mutex g_dataMutex;
 std::unordered_map<std::string, NamedDataBlock> g_namedDataBlocks; // persistent across reloads
 std::mutex g_runtimeMutex;
+struct DeferredMod {
+    std::wstring filePath;
+    std::string fileLabel;
+    std::string modName;
+    std::vector<std::string> requiredModules;
+    std::vector<ModSection> sections;
+    std::shared_ptr<mem::SymbolTable> syms;
+};
+
+struct DeferredSection {
+    std::string fileLabel;
+    std::shared_ptr<mem::SymbolTable> syms;
+    std::vector<std::string> requiredModules;
+    bool isSymbol = false;
+    std::string symName;
+    std::string symExpr;
+    ModSection sec;
+};
+
 std::vector<TickEntry> g_ticks;
 std::vector<HotkeyEntry> g_hotkeys;
 std::vector<LivePatchToggle> g_livePatchToggles;
 std::vector<std::shared_ptr<vm::HookRuntime>> g_liveToggleHooks;
 std::vector<std::shared_ptr<mem::SymbolTable>> g_symbolTables; // kept alive for hooks/ticks
+std::vector<DeferredMod> g_deferredMods;
+std::vector<DeferredSection> g_deferredSections;
 
 uintptr_t ResolveSpecialSymbol(const std::string& rawSym) {
     std::string s = Trim(rawSym);
@@ -369,8 +449,17 @@ LoaderConfig LoadGlobalIni() {
 std::string StripConfigComment(const std::string& line) {
     bool inQ = false;
     char qch = 0;
+    bool inBlockComment = false;
+    int braceDepth = 0;
     for (size_t i = 0; i < line.size(); ++i) {
         char c = line[i];
+        if (inBlockComment) {
+            if (c == '*' && i + 1 < line.size() && line[i + 1] == '/') {
+                inBlockComment = false;
+                ++i;
+            }
+            continue;
+        }
         if (inQ) {
             if (c == '\\' && i + 1 < line.size()) ++i;
             else if (c == qch) inQ = false;
@@ -379,21 +468,39 @@ std::string StripConfigComment(const std::string& line) {
         if (c == '"' || c == '\'') {
             inQ = true;
             qch = c;
-        } else if (c == ';' || c == '#') {
+        } else if (c == '{') {
+            ++braceDepth;
+        } else if (c == '}') {
+            if (braceDepth > 0) --braceDepth;
+        } else if (c == ';' && braceDepth == 0) {
             return line.substr(0, i);
+        } else if (c == '#') {
+            return (braceDepth == 0) ? line.substr(0, i) : line;
         } else if (c == '/' && i + 1 < line.size() && line[i + 1] == '/') {
-            return line.substr(0, i);
+            return (braceDepth == 0) ? line.substr(0, i) : line;
+        } else if (c == '/' && i + 1 < line.size() && line[i + 1] == '*') {
+            inBlockComment = true;
+            ++i;
         }
     }
     return line;
 }
 
-int CountBraceDelta(const std::string& s) {
-    int delta = 0;
+// Scans a line inside a { ... } block, honoring string escapes (\" / \\),
+// // and # line comments, and /* ... */ block comments.
+// Returns the index of the '}' that drops depth to <= 0, or npos if still open.
+size_t ScanBracesInLine(const std::string& s, size_t startIdx, int& depth, bool& inBlockComment) {
     bool inQ = false;
     char qch = 0;
-    for (size_t i = 0; i < s.size(); ++i) {
+    for (size_t i = startIdx; i < s.size(); ++i) {
         char c = s[i];
+        if (inBlockComment) {
+            if (c == '*' && i + 1 < s.size() && s[i + 1] == '/') {
+                inBlockComment = false;
+                ++i;
+            }
+            continue;
+        }
         if (inQ) {
             if (c == '\\' && i + 1 < s.size()) ++i;
             else if (c == qch) inQ = false;
@@ -404,13 +511,19 @@ int CountBraceDelta(const std::string& s) {
             qch = c;
         } else if (c == '#' || (c == '/' && i + 1 < s.size() && s[i + 1] == '/')) {
             break;
+        } else if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+            inBlockComment = true;
+            ++i;
         } else if (c == '{') {
-            ++delta;
+            ++depth;
         } else if (c == '}') {
-            --delta;
+            --depth;
+            if (depth <= 0) {
+                return i;
+            }
         }
     }
-    return delta;
+    return std::string::npos;
 }
 
 bool ParseModTxtFile(const std::wstring& path, std::vector<ModSection>& outSections, std::string& outErr) {
@@ -471,27 +584,24 @@ bool ParseModTxtFile(const std::wstring& path, std::vector<ModSection>& outSecti
         std::string key = ToLowerAscii(Trim(stripped.substr(0, eq)));
         std::string val = Trim(stripped.substr(eq + 1));
 
-        // Handle multi-line { ... } block
+        // Handle single-line or multi-line { ... } block
         if (!val.empty() && val.front() == '{') {
-            int depth = CountBraceDelta(val);
-            std::string body = val.substr(1);
-            if (depth <= 0) {
-                size_t closePos = body.rfind('}');
-                if (closePos != std::string::npos) body = body.substr(0, closePos);
+            int depth = 0;
+            bool inBlockComment = false;
+            size_t closePos = ScanBracesInLine(val, 0, depth, inBlockComment);
+            if (closePos != std::string::npos) {
+                val = val.substr(1, closePos - 1);
             } else {
+                std::string body = val.substr(1);
                 std::ostringstream oss;
                 if (!Trim(body).empty()) oss << body << "\n";
                 while (depth > 0 && idx + 1 < lines.size()) {
                     ++idx;
                     const std::string& rawLine = lines[idx];
-                    int d = CountBraceDelta(rawLine);
-                    depth += d;
-                    if (depth <= 0) {
-                        size_t closePos = rawLine.rfind('}');
-                        if (closePos != std::string::npos) {
-                            std::string tail = rawLine.substr(0, closePos);
-                            if (!Trim(tail).empty()) oss << tail << "\n";
-                        }
+                    size_t lineClose = ScanBracesInLine(rawLine, 0, depth, inBlockComment);
+                    if (lineClose != std::string::npos) {
+                        std::string tail = rawLine.substr(0, lineClose);
+                        if (!Trim(tail).empty()) oss << tail << "\n";
                         break;
                     }
                     oss << rawLine << "\n";
@@ -502,9 +612,8 @@ bool ParseModTxtFile(const std::wstring& path, std::vector<ModSection>& outSecti
                     outErr = buf;
                     return false;
                 }
-                body = oss.str();
+                val = oss.str();
             }
-            val = body;
         }
 
         if (!hasCurrent) {
@@ -596,25 +705,7 @@ std::unordered_map<std::string, asmjit::VarValue> SnapshotAsmVars() {
 }
 
 std::string ExpandPathMacros(const std::string& raw) {
-    std::string s = Unquote(raw);
-    auto replaceAll = [&](const std::string& from, const std::string& to) {
-        size_t pos = 0;
-        std::string lowS = ToLowerAscii(s);
-        std::string lowF = ToLowerAscii(from);
-        while ((pos = lowS.find(lowF, pos)) != std::string::npos) {
-            s.replace(pos, from.size(), to);
-            lowS = ToLowerAscii(s);
-            pos += to.size();
-        }
-    };
-    std::string dllDir = WideToUtf8(logger::GetDllDir());
-    if (!dllDir.empty() && dllDir.back() == '\\') dllDir.pop_back();
-    std::string exeDir = WideToUtf8(logger::GetExeDir());
-    if (!exeDir.empty() && exeDir.back() == '\\') exeDir.pop_back();
-    replaceAll("{mod_dir}", dllDir);
-    replaceAll("{dll_dir}", dllDir);
-    replaceAll("{exe_dir}", exeDir);
-    return s;
+    return fsutil::ExpandPathMacros(Unquote(raw));
 }
 
 bool VerifyExpectedBytesIfAny(
@@ -635,15 +726,127 @@ bool VerifyExpectedBytesIfAny(
     return true;
 }
 
-bool ExeMatchesList(const std::vector<std::string>& allowed) {
+bool ExeNameMatchesList(const std::string& exeBaseName, const std::vector<std::string>& allowed) {
     if (allowed.empty()) return true;
-    std::string cur = BaseNameUtf8(WideToUtf8(logger::GetExeName()));
     for (const auto& item : allowed) {
-        if (EqualsIgnoreCase(cur, BaseNameUtf8(item)) || WildcardMatch(item.c_str(), cur.c_str(), true)) {
+        if (EqualsIgnoreCase(exeBaseName, BaseNameUtf8(item)) ||
+            WildcardMatch(item.c_str(), exeBaseName.c_str(), true)) {
             return true;
         }
     }
     return false;
+}
+
+bool ExeMatchesList(const std::vector<std::string>& allowed) {
+    if (allowed.empty()) return true;
+    std::string cur = BaseNameUtf8(WideToUtf8(logger::GetExeName()));
+    return ExeNameMatchesList(cur, allowed);
+}
+
+// Lightweight early TargetExe check run before logger init, log rotation, or VEH/UEF setup.
+bool EarlyCheckTargetExeMatches(HMODULE selfModule) {
+    wchar_t dllPath[MAX_PATH] = {};
+    std::wstring dllDir;
+    DWORD dlen = GetModuleFileNameW(selfModule, dllPath, MAX_PATH);
+    if (dlen > 0 && dlen < MAX_PATH) {
+        std::wstring p(dllPath, dlen);
+        size_t slash = p.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            dllDir = p.substr(0, slash + 1);
+        }
+    }
+    if (dllDir.empty()) {
+        wchar_t cur[MAX_PATH] = {};
+        DWORD clen = GetCurrentDirectoryW(MAX_PATH, cur);
+        if (clen > 0 && clen < MAX_PATH) {
+            dllDir.assign(cur, clen);
+            if (dllDir.back() != L'\\') dllDir.push_back(L'\\');
+        }
+    }
+
+    std::wstring iniPath = dllDir + L"modloader.ini";
+    if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+
+    wchar_t targetBuf[1024] = {};
+    GetPrivateProfileStringW(L"Loader", L"TargetExe", L"", targetBuf, 1024, iniPath.c_str());
+    std::string targetExeStr = Trim(WideToUtf8(targetBuf));
+    if (targetExeStr.empty()) {
+        return true;
+    }
+
+    std::vector<std::string> allowed;
+    std::istringstream iss(targetExeStr);
+    std::string item;
+    while (std::getline(iss, item, ',')) {
+        std::string t = Trim(Unquote(item));
+        if (!t.empty()) allowed.push_back(t);
+    }
+    if (allowed.empty()) {
+        return true;
+    }
+
+    wchar_t exePath[MAX_PATH] = {};
+    DWORD elen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (elen == 0 || elen >= MAX_PATH) {
+        return true;
+    }
+    std::string exeBaseName = BaseNameUtf8(WideToUtf8(std::wstring(exePath, elen)));
+    return ExeNameMatchesList(exeBaseName, allowed);
+}
+
+std::vector<std::string> ParseCsvModules(const std::string& raw) {
+    std::vector<std::string> out;
+    std::istringstream iss(raw);
+    std::string item;
+    while (std::getline(iss, item, ',')) {
+        std::string t = Trim(Unquote(item));
+        if (!t.empty()) out.push_back(t);
+    }
+    return out;
+}
+
+std::string JoinStrings(const std::vector<std::string>& items) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += items[i];
+    }
+    return out;
+}
+
+void AppendUniqueMod(std::vector<std::string>& dst, const std::string& m) {
+    for (const auto& existing : dst) {
+        if (EqualsIgnoreCase(existing, m)) return;
+    }
+    dst.push_back(m);
+}
+
+std::vector<std::string> CollectMissingModules(
+    const std::string& addrExpr,
+    const std::unordered_map<std::string, std::vector<std::string>>& deferredSymDeps) {
+    std::vector<std::string> mods;
+    std::vector<std::string> symRefs;
+    mem::ExtractReferencedModules(addrExpr, mods, symRefs);
+
+    std::vector<std::string> missing;
+    for (const auto& m : mods) {
+        if (!mem::IsModuleLoaded(m)) {
+            AppendUniqueMod(missing, m);
+        }
+    }
+    for (const auto& sym : symRefs) {
+        auto it = deferredSymDeps.find(sym);
+        if (it != deferredSymDeps.end()) {
+            for (const auto& depMod : it->second) {
+                if (!mem::IsModuleLoaded(depMod)) {
+                    AppendUniqueMod(missing, depMod);
+                }
+            }
+        }
+    }
+    return missing;
 }
 
 // ============================================================================
@@ -1184,7 +1387,7 @@ bool ApplyHookOrTraceSection(
 
     if (isTrace) {
         rt->isTraceOnly = true;
-        rt->traceMessageTemplate = Unquote(GetKeyOr(sec, "message", "hit at {hookSiteVa:x} arg1={arg1:x} arg2={arg2:x}"));
+        rt->traceMessageTemplate = Unquote(GetKeyOr(sec, "message", "hit at {hookSiteVa:#x} arg1={arg1:#x} arg2={arg2:#x}"));
         rt->traceCompiledMsg = vm::CompileTemplate(rt->traceMessageTemplate, &g_vars, syms.get());
         if (const std::string* mh = FindKey(sec, "max_hits")) {
             rt->traceMaxHits = static_cast<uint32_t>(std::strtoul(mh->c_str(), nullptr, 0));
@@ -1213,6 +1416,12 @@ bool ApplyHookOrTraceSection(
         }
         if (!leaveSrc.empty() && !vm::CompileProgram(leaveSrc, rt->onLeave, err)) {
             logger::LogError("[%s:%s] on_leave compile error: %s", fileLabel.c_str(), name.c_str(), err.c_str());
+            return false;
+        }
+        if (rt->isCallSite &&
+            (vm::ProgramUsesSkipOriginal(rt->onEnter) || vm::ProgramUsesSkipOriginal(rt->onLeave))) {
+            logger::LogError("[%s:%s] skip_original() cannot be used inside a [Hook] with call_site=true; use return_val(0) to skip the call",
+                             fileLabel.c_str(), name.c_str());
             return false;
         }
         vm::BindHookPrograms(rt->onEnter, rt->onLeave, &g_vars, syms.get());
@@ -1335,6 +1544,347 @@ bool DirContainsAnyFile(const std::wstring& dir) {
     return false;
 }
 
+void ApplyModSections(
+    const std::vector<ModSection>& sections,
+    const std::shared_ptr<mem::SymbolTable>& syms,
+    const std::string& fileLabel,
+    const std::string& modName,
+    std::vector<file_redirect::RedirectRule>* redirectRules,
+    window_helper::WindowConfig* winCfg,
+    std::unordered_set<std::string>* seenVars,
+    bool allowDefer) {
+    std::unordered_map<std::string, std::vector<std::string>> deferredSymDeps;
+
+    for (const auto& sec : sections) {
+        if (sec.type == "mod") continue;
+
+        if (sec.type == "vars" || sec.type == "var") {
+            for (const auto& kv : sec.entries) {
+                std::string vname = kv.key;
+                if (!vname.empty() && vname[0] == '$') vname = vname.substr(1);
+                vm::Value val;
+                std::string err;
+                if (!ParseVarValue(kv.value, *syms, val, err)) {
+                    logger::LogError("[%s] Var '$%s' error: %s", fileLabel.c_str(), vname.c_str(), err.c_str());
+                } else {
+                    vm::Value savedVal;
+                    if (ui::TryLoadSavedVarOverride(fileLabel, vname, savedVal)) {
+                        val = savedVal;
+                    }
+                    g_vars.Set(vname, val);
+                    if (seenVars) seenVars->insert(ToLowerAscii(vname));
+                    ui::RegisterVarOrigin(vname, fileLabel);
+                }
+            }
+        } else if (sec.type == "symbol" || sec.type == "symbols") {
+            for (const auto& kv : sec.entries) {
+                std::string sname = kv.key;
+                if (!sname.empty() && sname[0] == '@') sname = sname.substr(1);
+                std::string lowSname = ToLowerAscii(sname);
+                if (allowDefer) {
+                    auto missing = CollectMissingModules(kv.value, deferredSymDeps);
+                    if (!missing.empty()) {
+                        deferredSymDeps[lowSname] = missing;
+                        DeferredSection ds;
+                        ds.fileLabel = fileLabel;
+                        ds.syms = syms;
+                        ds.requiredModules = missing;
+                        ds.isSymbol = true;
+                        ds.symName = lowSname;
+                        ds.symExpr = kv.value;
+                        {
+                            std::lock_guard<std::mutex> lock(g_runtimeMutex);
+                            g_deferredSections.push_back(std::move(ds));
+                        }
+                        logger::LogInfo("[Deferred] [%s] Symbol '@%s' waiting for module(s): %s",
+                                        fileLabel.c_str(), sname.c_str(), JoinStrings(missing).c_str());
+                        continue;
+                    }
+                }
+                uintptr_t addr = 0;
+                std::string err;
+                if (!mem::ResolveAddressExpression(kv.value, *syms, addr, err)) {
+                    logger::LogError("[%s] Symbol '@%s' failed: %s", fileLabel.c_str(), sname.c_str(), err.c_str());
+                } else {
+                    syms->symbols[lowSname] = addr;
+                    logger::LogDebug("[%s] @%s = 0x%llX", fileLabel.c_str(), sname.c_str(), static_cast<unsigned long long>(addr));
+                }
+            }
+        } else if (sec.type == "data") {
+            ApplyDataSection(sec, *syms, fileLabel);
+        } else if (sec.type == "patch" || sec.type == "codecave" || sec.type == "asm" ||
+                   sec.type == "hook" || sec.type == "trace") {
+            if (allowDefer) {
+                std::string targetStr = GetKeyOr(sec, "target");
+                if (!targetStr.empty()) {
+                    auto missing = CollectMissingModules(targetStr, deferredSymDeps);
+                    if (!missing.empty()) {
+                        std::string label = Unquote(GetKeyOr(sec, "name", (sec.type + "@" + std::to_string(sec.lineNum)).c_str()));
+                        DeferredSection ds;
+                        ds.fileLabel = fileLabel;
+                        ds.syms = syms;
+                        ds.requiredModules = missing;
+                        ds.isSymbol = false;
+                        ds.sec = sec;
+                        {
+                            std::lock_guard<std::mutex> lock(g_runtimeMutex);
+                            g_deferredSections.push_back(std::move(ds));
+                        }
+                        logger::LogInfo("[Deferred] [%s] [%s] '%s' waiting for module(s): %s",
+                                        fileLabel.c_str(), sec.type.c_str(), label.c_str(), JoinStrings(missing).c_str());
+                        continue;
+                    }
+                }
+            }
+            if (sec.type == "patch") {
+                ApplyPatchSection(sec, syms, fileLabel);
+            } else if (sec.type == "codecave" || sec.type == "asm") {
+                ApplyCodecaveSection(sec, syms, fileLabel);
+            } else if (sec.type == "hook") {
+                ApplyHookOrTraceSection(sec, syms, fileLabel, false);
+            } else {
+                ApplyHookOrTraceSection(sec, syms, fileLabel, true);
+            }
+        } else if (sec.type == "tick" || sec.type == "freeze") {
+            bool skip = false;
+            std::string err;
+            if (!EvalSectionCondition(sec, *syms, skip, err)) {
+                logger::LogError("[%s] [Tick] condition error: %s", fileLabel.c_str(), err.c_str());
+                continue;
+            }
+            if (skip) continue;
+            TickEntry te;
+            te.name = Unquote(GetKeyOr(sec, "name", ("Tick@" + std::to_string(sec.lineNum)).c_str()));
+            if (const std::string* iv = FindKey(sec, "interval_ms")) {
+                te.intervalMs = static_cast<uint32_t>(std::strtoul(iv->c_str(), nullptr, 0));
+            }
+            std::string codeSrc = GetKeyOr(sec, "code");
+            if (!codeSrc.empty() && vm::CompileProgram(codeSrc, te.code, err)) {
+                te.symbols = *syms;
+                vm::BindProgram(te.code, &g_vars, &te.symbols);
+                std::lock_guard<std::mutex> lock(g_runtimeMutex);
+                g_ticks.push_back(std::move(te));
+            } else {
+                logger::LogError("[%s:%s] [Tick] compile error: %s", fileLabel.c_str(), te.name.c_str(), err.c_str());
+            }
+        } else if (sec.type == "hotkey") {
+            bool skip = false;
+            std::string err;
+            if (!EvalSectionCondition(sec, *syms, skip, err)) {
+                logger::LogError("[%s] [Hotkey] condition error: %s", fileLabel.c_str(), err.c_str());
+                continue;
+            }
+            if (skip) continue;
+            HotkeyEntry hk;
+            hk.name = Unquote(GetKeyOr(sec, "name", ("Hotkey@" + std::to_string(sec.lineNum)).c_str()));
+            hk.key = ParseKeyCombo(GetKeyOr(sec, "key"), 0);
+            std::string tv = Unquote(GetKeyOr(sec, "toggle"));
+            if (!tv.empty() && tv[0] == '$') tv = tv.substr(1);
+            hk.toggleVar = ToLowerAscii(tv);
+            hk.beep = ParseBoolStr(GetKeyOr(sec, "beep", "false"), false);
+            std::string pressSrc = GetKeyOr(sec, "on_press");
+            if (pressSrc.empty()) pressSrc = GetKeyOr(sec, "code");
+            if (!pressSrc.empty() && !vm::CompileProgram(pressSrc, hk.onPress, err)) {
+                logger::LogError("[%s:%s] [Hotkey] compile error: %s", fileLabel.c_str(), hk.name.c_str(), err.c_str());
+                continue;
+            }
+            if (hk.key.vk != 0) {
+                hk.symbols = *syms;
+                vm::BindProgram(hk.onPress, &g_vars, &hk.symbols);
+                std::lock_guard<std::mutex> lock(g_runtimeMutex);
+                g_hotkeys.push_back(std::move(hk));
+            } else {
+                logger::LogWarn("[%s:%s] [Hotkey] missing/invalid key", fileLabel.c_str(), hk.name.c_str());
+            }
+        } else if (sec.type == "fileredirect") {
+            if (!redirectRules) continue;
+            bool skip = false;
+            std::string err;
+            if (!EvalSectionCondition(sec, *syms, skip, err) || skip) continue;
+            file_redirect::RedirectRule rr;
+            rr.name = Unquote(GetKeyOr(sec, "name", "Rule"));
+            if (const std::string* ld = FindKey(sec, "loose_dir")) {
+                rr.looseDir = Utf8ToWide(ExpandPathMacros(*ld));
+            }
+            if (const std::string* m = FindKey(sec, "match")) {
+                rr.matchPattern = Utf8ToWide(ExpandPathMacros(*m));
+            }
+            if (const std::string* t = FindKey(sec, "to")) {
+                rr.toPath = Utf8ToWide(ExpandPathMacros(*t));
+            }
+            if (const std::string* rd = FindKey(sec, "replace_dir")) {
+                rr.replaceDir = Utf8ToWide(ExpandPathMacros(*rd));
+            }
+            redirectRules->push_back(std::move(rr));
+        } else if (sec.type == "window") {
+            if (!winCfg) continue;
+            bool skip = false;
+            std::string err;
+            if (!EvalSectionCondition(sec, *syms, skip, err) || skip) continue;
+            winCfg->active = true;
+            if (const std::string* b = FindKey(sec, "borderless")) winCfg->borderless = ParseBoolStr(*b, false);
+            if (const std::string* w = FindKey(sec, "width")) winCfg->width = std::atoi(w->c_str());
+            if (const std::string* h = FindKey(sec, "height")) winCfg->height = std::atoi(h->c_str());
+            if (const std::string* px = FindKey(sec, "pos_x")) {
+                if (!EqualsIgnoreCase(Unquote(*px), "auto")) {
+                    winCfg->hasPosX = true;
+                    winCfg->posX = std::atoi(px->c_str());
+                }
+            }
+            if (const std::string* py = FindKey(sec, "pos_y")) {
+                if (!EqualsIgnoreCase(Unquote(*py), "auto")) {
+                    winCfg->hasPosY = true;
+                    winCfg->posY = std::atoi(py->c_str());
+                }
+            }
+            if (const std::string* pt = FindKey(sec, "prevent_topmost")) {
+                winCfg->preventTopmost = ParseBoolStr(*pt, true);
+            }
+        } else if (sec.type == "ui") {
+            bool skip = false;
+            std::string err;
+            if (!EvalSectionCondition(sec, *syms, skip, err)) {
+                logger::LogError("[%s] [UI] condition error: %s", fileLabel.c_str(), err.c_str());
+                continue;
+            }
+            if (skip) continue;
+            std::string tabTitle = Unquote(GetKeyOr(sec, "tab", modName.c_str()));
+            std::string widgetsBlock = GetKeyOr(sec, "widgets");
+            if (!widgetsBlock.empty()) {
+                std::vector<ui::UiWidget> widgets;
+                if (!ui::ParseUiWidgetsBlock(widgetsBlock, *syms, fileLabel, widgets, err)) {
+                    logger::LogError("[%s] [UI] parse error: %s", fileLabel.c_str(), err.c_str());
+                } else {
+                    ui::AddUiTabSection(tabTitle, std::move(widgets));
+                }
+            }
+        } else if (sec.type == "hud") {
+            std::string hudName = Unquote(GetKeyOr(sec, "name", ("Hud@" + std::to_string(sec.lineNum)).c_str()));
+            ui::HudSection hud;
+            hud.name = hudName;
+            hud.symbols = *syms;
+            std::string err;
+            if (const std::string* condStr = FindKey(sec, "if")) {
+                if (!condStr->empty() && !vm::CompileExpression(*condStr, hud.visibleIf, err)) {
+                    logger::LogError("[%s:%s] [HUD] 'if' compile error: %s", fileLabel.c_str(), hudName.c_str(), err.c_str());
+                    continue;
+                }
+            }
+            if (const std::string* cornerStr = FindKey(sec, "corner")) {
+                if (!cornerStr->empty() && !vm::CompileExpression(*cornerStr, hud.cornerExpr, err)) {
+                    logger::LogError("[%s:%s] [HUD] 'corner' compile error: %s", fileLabel.c_str(), hudName.c_str(), err.c_str());
+                    continue;
+                }
+            }
+            if (const std::string* aStr = FindKey(sec, "alpha")) {
+                hud.alpha = std::clamp(std::strtof(aStr->c_str(), nullptr), 0.15f, 1.0f);
+            }
+            if (const std::string* wStr = FindKey(sec, "width")) {
+                hud.width = std::clamp(std::strtof(wStr->c_str(), nullptr), 160.0f, 900.0f);
+            }
+            std::string widgetsBlock = GetKeyOr(sec, "widgets");
+            if (!widgetsBlock.empty()) {
+                if (!ui::ParseUiWidgetsBlock(widgetsBlock, *syms, fileLabel, hud.widgets, err)) {
+                    logger::LogError("[%s:%s] [HUD] parse error: %s", fileLabel.c_str(), hudName.c_str(), err.c_str());
+                } else {
+                    ui::AddHudSection(std::move(hud));
+                }
+            }
+        } else {
+            logger::LogWarn("[%s] Unknown section '[%s]'", fileLabel.c_str(), sec.type.c_str());
+        }
+    }
+}
+
+void UpdateDeferredFlag() {
+    std::lock_guard<std::mutex> lock(g_runtimeMutex);
+    g_hasDeferredWork.store(!g_deferredMods.empty() || !g_deferredSections.empty(), std::memory_order_release);
+}
+
+void ProcessDeferredItems() {
+    std::vector<DeferredMod> readyMods;
+    std::vector<DeferredSection> readySections;
+
+    auto allLoaded = [](const std::vector<std::string>& req) {
+        for (const auto& m : req) {
+            if (!mem::IsModuleLoaded(m)) return false;
+        }
+        return true;
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        for (auto it = g_deferredSections.begin(); it != g_deferredSections.end();) {
+            if (allLoaded(it->requiredModules)) {
+                readySections.push_back(std::move(*it));
+                it = g_deferredSections.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_deferredMods.begin(); it != g_deferredMods.end();) {
+            if (allLoaded(it->requiredModules)) {
+                readyMods.push_back(std::move(*it));
+                it = g_deferredMods.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        g_hasDeferredWork.store(!g_deferredMods.empty() || !g_deferredSections.empty(), std::memory_order_release);
+    }
+
+    if (readySections.empty() && readyMods.empty()) {
+        return;
+    }
+
+    mem::BeginPatchBatch();
+
+    // Resolve deferred symbols before dependent patches/codecaves/hooks.
+    for (const auto& ds : readySections) {
+        if (!ds.isSymbol) continue;
+        uintptr_t addr = 0;
+        std::string err;
+        if (!mem::ResolveAddressExpression(ds.symExpr, *ds.syms, addr, err)) {
+            logger::LogError("[Deferred] [%s] Symbol '@%s' failed: %s",
+                             ds.fileLabel.c_str(), ds.symName.c_str(), err.c_str());
+        } else {
+            ds.syms->symbols[ds.symName] = addr;
+            logger::LogInfo("[Deferred] [%s] Symbol '@%s' = 0x%llX",
+                            ds.fileLabel.c_str(), ds.symName.c_str(), static_cast<unsigned long long>(addr));
+        }
+    }
+
+    for (const auto& ds : readySections) {
+        if (ds.isSymbol) continue;
+        if (ds.sec.type == "patch") {
+            ApplyPatchSection(ds.sec, ds.syms, ds.fileLabel);
+        } else if (ds.sec.type == "codecave" || ds.sec.type == "asm") {
+            ApplyCodecaveSection(ds.sec, ds.syms, ds.fileLabel);
+        } else if (ds.sec.type == "hook") {
+            ApplyHookOrTraceSection(ds.sec, ds.syms, ds.fileLabel, false);
+        } else if (ds.sec.type == "trace") {
+            ApplyHookOrTraceSection(ds.sec, ds.syms, ds.fileLabel, true);
+        }
+    }
+
+    for (const auto& dm : readyMods) {
+        logger::LogInfo("[Deferred] Applying mod '%s' (%s) after module(s) loaded: %s",
+                        dm.modName.c_str(), dm.fileLabel.c_str(), JoinStrings(dm.requiredModules).c_str());
+        for (const auto& sec : dm.sections) {
+            if (sec.type == "mod") {
+                WaitForAnchorIfNeeded(sec, *dm.syms, dm.fileLabel);
+                break;
+            }
+        }
+        ApplyModSections(dm.sections, dm.syms, dm.fileLabel, dm.modName, nullptr, nullptr, nullptr, true);
+    }
+
+    mem::CommitPatchBatch();
+    UpdateDeferredFlag();
+    logger::LogInfo("[Deferred] Applied %zu section(s) and %zu mod(s).",
+                    readySections.size(), readyMods.size());
+}
+
 void ApplyAllMods(bool isReload) {
     mem::Init();
     mem::SetSpecialSymbolResolver(ResolveSpecialSymbol);
@@ -1342,6 +1892,7 @@ void ApplyAllMods(bool isReload) {
     if (isReload) {
         logger::LogInfo("Hot-reloading mods...");
         vm::DeactivateAllHooks();
+        audio::StopAllForReload();
         mem::RevertAllPatches();
         vm::TryReclaimRetiredHooks(50);
     }
@@ -1353,20 +1904,18 @@ void ApplyAllMods(bool isReload) {
         g_livePatchToggles.clear();
         g_liveToggleHooks.clear();
         g_symbolTables.clear();
+        g_deferredMods.clear();
+        g_deferredSections.clear();
+        g_hasDeferredWork.store(false, std::memory_order_release);
     }
 
     LoaderConfig cfg = LoadGlobalIni();
     g_loaderCfg = cfg;
     logger::SetLevel(cfg.logLevel);
 
-    if (cfg.debugConsole && !logger::IsConsoleOpen()) {
-        logger::OpenConsole();
-    }
-    if (cfg.installCrashLogger) {
-        logger::InstallCrashHandler();
-    }
-
     if (!cfg.enabled) {
+        audio::StopAllForReload();
+        logger::UninstallCrashHandler();
         g_vars.Clear();
         logger::LogInfo("ModLoader disabled in modloader.ini (Enabled=0).");
         file_redirect::Configure({}, false, "*");
@@ -1375,12 +1924,20 @@ void ApplyAllMods(bool isReload) {
     }
 
     if (!ExeMatchesList(cfg.targetExes)) {
+        logger::UninstallCrashHandler();
         g_vars.Clear();
         logger::LogInfo("Skipping mod loading: current EXE '%s' does not match TargetExe filter.",
                         WideToUtf8(logger::GetExeName()).c_str());
         file_redirect::Configure({}, false, "*");
         window_helper::Configure({});
         return;
+    }
+
+    if (cfg.debugConsole && !logger::IsConsoleOpen()) {
+        logger::OpenConsole();
+    }
+    if (cfg.installCrashLogger) {
+        logger::InstallCrashHandler();
     }
 
     // Collect mod files
@@ -1438,7 +1995,9 @@ void ApplyAllMods(bool isReload) {
 
         // Pre-pass: check [Mod] header
         bool modEnabled = true;
+        bool modDeferred = false;
         std::string modName = fileLabel;
+        std::vector<std::string> waitModulesMissing;
         for (const auto& sec : sections) {
             if (sec.type == "mod") {
                 if (const std::string* n = FindKey(sec, "name")) modName = Unquote(*n);
@@ -1447,19 +2006,26 @@ void ApplyAllMods(bool isReload) {
                     syms->canonicalImageBase = static_cast<uintptr_t>(_strtoui64(Unquote(*ib).c_str(), nullptr, 0));
                 }
                 if (const std::string* exeFilter = FindKey(sec, "exe")) {
-                    std::vector<std::string> allowed;
-                    std::istringstream iss(Unquote(*exeFilter));
-                    std::string item;
-                    while (std::getline(iss, item, ',')) {
-                        std::string t = Trim(item);
-                        if (!t.empty()) allowed.push_back(t);
-                    }
+                    auto allowed = ParseCsvModules(*exeFilter);
                     if (!ExeMatchesList(allowed)) {
                         modEnabled = false;
                         logger::LogInfo("[%s] Skipped (exe filter mismatch)", fileLabel.c_str());
                     }
                 }
                 if (modEnabled) {
+                    if (const std::string* wm = FindKey(sec, "wait_module")) {
+                        auto mods = ParseCsvModules(*wm);
+                        for (const auto& m : mods) {
+                            if (!mem::IsModuleLoaded(m)) {
+                                AppendUniqueMod(waitModulesMissing, m);
+                            }
+                        }
+                        if (!waitModulesMissing.empty()) {
+                            modDeferred = true;
+                        }
+                    }
+                }
+                if (modEnabled && !modDeferred) {
                     WaitForAnchorIfNeeded(sec, *syms, fileLabel);
                 }
                 break;
@@ -1471,204 +2037,32 @@ void ApplyAllMods(bool isReload) {
             continue;
         }
 
+        if (modDeferred) {
+            logger::LogInfo("[Deferred] Mod '%s' (%s) waiting for module(s): %s",
+                            modName.c_str(), fileLabel.c_str(), JoinStrings(waitModulesMissing).c_str());
+            DeferredMod dm;
+            dm.filePath = filePath;
+            dm.fileLabel = fileLabel;
+            dm.modName = modName;
+            dm.requiredModules = std::move(waitModulesMissing);
+            dm.sections = std::move(sections);
+            dm.syms = syms;
+            {
+                std::lock_guard<std::mutex> lock(g_runtimeMutex);
+                g_deferredMods.push_back(std::move(dm));
+            }
+            continue;
+        }
+
         logger::LogInfo("[Mod] Loading '%s' (%s)...", modName.c_str(), fileLabel.c_str());
         ++loadedMods;
         loadedModNames.push_back(modName + " (" + fileLabel + ")");
 
-        for (const auto& sec : sections) {
-            if (sec.type == "mod") continue;
-
-            if (sec.type == "vars" || sec.type == "var") {
-                for (const auto& kv : sec.entries) {
-                    std::string vname = kv.key;
-                    if (!vname.empty() && vname[0] == '$') vname = vname.substr(1);
-                    vm::Value val;
-                    std::string err;
-                    if (!ParseVarValue(kv.value, *syms, val, err)) {
-                        logger::LogError("[%s] Var '$%s' error: %s", fileLabel.c_str(), vname.c_str(), err.c_str());
-                    } else {
-                        vm::Value savedVal;
-                        if (ui::TryLoadSavedVarOverride(fileLabel, vname, savedVal)) {
-                            val = savedVal;
-                        }
-                        g_vars.Set(vname, val);
-                        seenVars.insert(ToLowerAscii(vname));
-                        ui::RegisterVarOrigin(vname, fileLabel);
-                    }
-                }
-            } else if (sec.type == "symbol" || sec.type == "symbols") {
-                for (const auto& kv : sec.entries) {
-                    std::string sname = kv.key;
-                    if (!sname.empty() && sname[0] == '@') sname = sname.substr(1);
-                    uintptr_t addr = 0;
-                    std::string err;
-                    if (!mem::ResolveAddressExpression(kv.value, *syms, addr, err)) {
-                        logger::LogError("[%s] Symbol '@%s' failed: %s", fileLabel.c_str(), sname.c_str(), err.c_str());
-                    } else {
-                        syms->symbols[ToLowerAscii(sname)] = addr;
-                        logger::LogDebug("[%s] @%s = 0x%llX", fileLabel.c_str(), sname.c_str(), static_cast<unsigned long long>(addr));
-                    }
-                }
-            } else if (sec.type == "data") {
-                ApplyDataSection(sec, *syms, fileLabel);
-            } else if (sec.type == "patch") {
-                ApplyPatchSection(sec, syms, fileLabel);
-            } else if (sec.type == "codecave" || sec.type == "asm") {
-                ApplyCodecaveSection(sec, syms, fileLabel);
-            } else if (sec.type == "hook") {
-                ApplyHookOrTraceSection(sec, syms, fileLabel, false);
-            } else if (sec.type == "trace") {
-                ApplyHookOrTraceSection(sec, syms, fileLabel, true);
-            } else if (sec.type == "tick" || sec.type == "freeze") {
-                bool skip = false;
-                std::string err;
-                if (!EvalSectionCondition(sec, *syms, skip, err)) {
-                    logger::LogError("[%s] [Tick] condition error: %s", fileLabel.c_str(), err.c_str());
-                    continue;
-                }
-                if (skip) continue;
-                TickEntry te;
-                te.name = Unquote(GetKeyOr(sec, "name", ("Tick@" + std::to_string(sec.lineNum)).c_str()));
-                if (const std::string* iv = FindKey(sec, "interval_ms")) {
-                    te.intervalMs = static_cast<uint32_t>(std::strtoul(iv->c_str(), nullptr, 0));
-                }
-                std::string codeSrc = GetKeyOr(sec, "code");
-                if (!codeSrc.empty() && vm::CompileProgram(codeSrc, te.code, err)) {
-                    te.symbols = *syms;
-                    vm::BindProgram(te.code, &g_vars, &te.symbols);
-                    std::lock_guard<std::mutex> lock(g_runtimeMutex);
-                    g_ticks.push_back(std::move(te));
-                } else {
-                    logger::LogError("[%s:%s] [Tick] compile error: %s", fileLabel.c_str(), te.name.c_str(), err.c_str());
-                }
-            } else if (sec.type == "hotkey") {
-                bool skip = false;
-                std::string err;
-                if (!EvalSectionCondition(sec, *syms, skip, err)) {
-                    logger::LogError("[%s] [Hotkey] condition error: %s", fileLabel.c_str(), err.c_str());
-                    continue;
-                }
-                if (skip) continue;
-                HotkeyEntry hk;
-                hk.name = Unquote(GetKeyOr(sec, "name", ("Hotkey@" + std::to_string(sec.lineNum)).c_str()));
-                hk.key = ParseKeyCombo(GetKeyOr(sec, "key"), 0);
-                std::string tv = Unquote(GetKeyOr(sec, "toggle"));
-                if (!tv.empty() && tv[0] == '$') tv = tv.substr(1);
-                hk.toggleVar = ToLowerAscii(tv);
-                hk.beep = ParseBoolStr(GetKeyOr(sec, "beep", "false"), false);
-                std::string pressSrc = GetKeyOr(sec, "on_press");
-                if (pressSrc.empty()) pressSrc = GetKeyOr(sec, "code");
-                if (!pressSrc.empty() && !vm::CompileProgram(pressSrc, hk.onPress, err)) {
-                    logger::LogError("[%s:%s] [Hotkey] compile error: %s", fileLabel.c_str(), hk.name.c_str(), err.c_str());
-                    continue;
-                }
-                if (hk.key.vk != 0) {
-                    hk.symbols = *syms;
-                    vm::BindProgram(hk.onPress, &g_vars, &hk.symbols);
-                    std::lock_guard<std::mutex> lock(g_runtimeMutex);
-                    g_hotkeys.push_back(std::move(hk));
-                } else {
-                    logger::LogWarn("[%s:%s] [Hotkey] missing/invalid key", fileLabel.c_str(), hk.name.c_str());
-                }
-            } else if (sec.type == "fileredirect") {
-                bool skip = false;
-                std::string err;
-                if (!EvalSectionCondition(sec, *syms, skip, err) || skip) continue;
-                file_redirect::RedirectRule rr;
-                rr.name = Unquote(GetKeyOr(sec, "name", "Rule"));
-                if (const std::string* ld = FindKey(sec, "loose_dir")) {
-                    rr.looseDir = Utf8ToWide(ExpandPathMacros(*ld));
-                }
-                if (const std::string* m = FindKey(sec, "match")) {
-                    rr.matchPattern = Utf8ToWide(ExpandPathMacros(*m));
-                }
-                if (const std::string* t = FindKey(sec, "to")) {
-                    rr.toPath = Utf8ToWide(ExpandPathMacros(*t));
-                }
-                if (const std::string* rd = FindKey(sec, "replace_dir")) {
-                    rr.replaceDir = Utf8ToWide(ExpandPathMacros(*rd));
-                }
-                redirectRules.push_back(std::move(rr));
-            } else if (sec.type == "window") {
-                bool skip = false;
-                std::string err;
-                if (!EvalSectionCondition(sec, *syms, skip, err) || skip) continue;
-                winCfg.active = true;
-                if (const std::string* b = FindKey(sec, "borderless")) winCfg.borderless = ParseBoolStr(*b, false);
-                if (const std::string* w = FindKey(sec, "width")) winCfg.width = std::atoi(w->c_str());
-                if (const std::string* h = FindKey(sec, "height")) winCfg.height = std::atoi(h->c_str());
-                if (const std::string* px = FindKey(sec, "pos_x")) {
-                    if (!EqualsIgnoreCase(Unquote(*px), "auto")) {
-                        winCfg.hasPosX = true;
-                        winCfg.posX = std::atoi(px->c_str());
-                    }
-                }
-                if (const std::string* py = FindKey(sec, "pos_y")) {
-                    if (!EqualsIgnoreCase(Unquote(*py), "auto")) {
-                        winCfg.hasPosY = true;
-                        winCfg.posY = std::atoi(py->c_str());
-                    }
-                }
-                if (const std::string* pt = FindKey(sec, "prevent_topmost")) {
-                    winCfg.preventTopmost = ParseBoolStr(*pt, true);
-                }
-            } else if (sec.type == "ui") {
-                bool skip = false;
-                std::string err;
-                if (!EvalSectionCondition(sec, *syms, skip, err)) {
-                    logger::LogError("[%s] [UI] condition error: %s", fileLabel.c_str(), err.c_str());
-                    continue;
-                }
-                if (skip) continue;
-                std::string tabTitle = Unquote(GetKeyOr(sec, "tab", modName.c_str()));
-                std::string widgetsBlock = GetKeyOr(sec, "widgets");
-                if (!widgetsBlock.empty()) {
-                    std::vector<ui::UiWidget> widgets;
-                    if (!ui::ParseUiWidgetsBlock(widgetsBlock, *syms, fileLabel, widgets, err)) {
-                        logger::LogError("[%s] [UI] parse error: %s", fileLabel.c_str(), err.c_str());
-                    } else {
-                        ui::AddUiTabSection(tabTitle, std::move(widgets));
-                    }
-                }
-            } else if (sec.type == "hud") {
-                std::string hudName = Unquote(GetKeyOr(sec, "name", ("Hud@" + std::to_string(sec.lineNum)).c_str()));
-                ui::HudSection hud;
-                hud.name = hudName;
-                hud.symbols = *syms;
-                std::string err;
-                if (const std::string* condStr = FindKey(sec, "if")) {
-                    if (!condStr->empty() && !vm::CompileExpression(*condStr, hud.visibleIf, err)) {
-                        logger::LogError("[%s:%s] [HUD] 'if' compile error: %s", fileLabel.c_str(), hudName.c_str(), err.c_str());
-                        continue;
-                    }
-                }
-                if (const std::string* cornerStr = FindKey(sec, "corner")) {
-                    if (!cornerStr->empty() && !vm::CompileExpression(*cornerStr, hud.cornerExpr, err)) {
-                        logger::LogError("[%s:%s] [HUD] 'corner' compile error: %s", fileLabel.c_str(), hudName.c_str(), err.c_str());
-                        continue;
-                    }
-                }
-                if (const std::string* aStr = FindKey(sec, "alpha")) {
-                    hud.alpha = std::clamp(std::strtof(aStr->c_str(), nullptr), 0.15f, 1.0f);
-                }
-                if (const std::string* wStr = FindKey(sec, "width")) {
-                    hud.width = std::clamp(std::strtof(wStr->c_str(), nullptr), 160.0f, 900.0f);
-                }
-                std::string widgetsBlock = GetKeyOr(sec, "widgets");
-                if (!widgetsBlock.empty()) {
-                    if (!ui::ParseUiWidgetsBlock(widgetsBlock, *syms, fileLabel, hud.widgets, err)) {
-                        logger::LogError("[%s:%s] [HUD] parse error: %s", fileLabel.c_str(), hudName.c_str(), err.c_str());
-                    } else {
-                        ui::AddHudSection(std::move(hud));
-                    }
-                }
-            } else {
-                logger::LogWarn("[%s] Unknown section '[%s]'", fileLabel.c_str(), sec.type.c_str());
-            }
-        }
+        ApplyModSections(sections, syms, fileLabel, modName, &redirectRules, &winCfg, &seenVars, true);
     }
 
     mem::CommitPatchBatch();
+    UpdateDeferredFlag();
 
     {
         std::lock_guard<std::mutex> vlock(g_vars.mutex);
@@ -1705,9 +2099,17 @@ void ApplyAllMods(bool isReload) {
 
 DWORD WINAPI ModWorkerProc(LPVOID param) {
     HMODULE self = static_cast<HMODULE>(param);
+    if (!EarlyCheckTargetExeMatches(self)) {
+        return 0;
+    }
+    g_loaderActivated.store(true, std::memory_order_release);
     logger::Init(self);
+    RegisterDllNotification();
 
     ApplyAllMods(false);
+    if (g_hasDeferredWork.load(std::memory_order_acquire)) {
+        ProcessDeferredItems();
+    }
 
     auto lastSnaps = CollectModFileSnapshots(g_loaderCfg);
     std::vector<ModFileSnapshot> pendingSnaps;
@@ -1717,10 +2119,22 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
     uint64_t lastWinCheckMs = 0;
     uint64_t lastUiFreezeMs = 0;
     uint64_t lastReclaimMs = 0;
+    uint64_t lastDeferredFallbackMs = GetTickCount64();
+    uint64_t lastDllSeq = g_dllLoadSeq.load(std::memory_order_acquire);
     uint64_t lastVarEpoch = g_vars.GetChangeEpoch();
 
     while (!g_stopRequested.load(std::memory_order_acquire)) {
         uint64_t now = GetTickCount64();
+
+        // 0. Deferred module-targeted mods/sections (woken by LdrRegisterDllNotification or fallback timer)
+        if (g_hasDeferredWork.load(std::memory_order_acquire)) {
+            uint64_t curDllSeq = g_dllLoadSeq.load(std::memory_order_acquire);
+            if (curDllSeq != lastDllSeq || (now - lastDeferredFallbackMs >= 250)) {
+                lastDllSeq = curDllSeq;
+                lastDeferredFallbackMs = now;
+                ProcessDeferredItems();
+            }
+        }
 
         // 1. Built-in Hotkeys (F5 reload, F9 debug console)
         if (PollKeyEdge(g_loaderCfg.hotReloadKey, g_loaderCfg.requireWindowFocus)) {
@@ -1751,8 +2165,12 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
         // 3. Execute pending hot-reload
         if (g_reloadRequested.exchange(false, std::memory_order_acq_rel)) {
             ApplyAllMods(true);
+            if (g_hasDeferredWork.load(std::memory_order_acquire)) {
+                ProcessDeferredItems();
+            }
             lastSnaps = CollectModFileSnapshots(g_loaderCfg);
             pendingChange = false;
+            lastDllSeq = g_dllLoadSeq.load(std::memory_order_acquire);
             lastVarEpoch = g_vars.GetChangeEpoch();
         }
 
@@ -1821,6 +2239,7 @@ DWORD WINAPI ModWorkerProc(LPVOID param) {
         }
     }
 
+    UnregisterDllNotification();
     return 0;
 }
 
@@ -1832,6 +2251,7 @@ void StartWorker(HMODULE selfModule) {
     if (!g_reloadEvent) {
         g_reloadEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
+    g_wakeEvent.store(g_reloadEvent, std::memory_order_release);
     g_workerThread = CreateThread(nullptr, 0, ModWorkerProc, selfModule, 0, nullptr);
 }
 
@@ -1845,10 +2265,16 @@ void ShutdownWorker() {
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;
     }
+    UnregisterDllNotification();
+    g_wakeEvent.store(nullptr, std::memory_order_release);
     if (g_reloadEvent) {
         CloseHandle(g_reloadEvent);
         g_reloadEvent = nullptr;
     }
+    if (!g_loaderActivated.load(std::memory_order_acquire)) {
+        return;
+    }
+    audio::BeginShutdownFromDllMain();
     gui::Shutdown();
     file_redirect::Shutdown();
     vm::DeactivateAllHooks();

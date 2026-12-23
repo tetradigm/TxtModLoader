@@ -16,6 +16,12 @@ $HudCorner = 1
 $HotBonus = 7
 $LiveScale = 3
 $LiveToggle = 0
+$FeatureActive = 0
+$BigConstVar = 5
+$FloatFilterVar = 1.5
+$TickReturnCheck = 0
+$SelectedTrack = "01_alpha.wav"
+$MissingTrack = "deleted_song.mp3"
 
 [Data]
 name = TestFlags
@@ -216,6 +222,157 @@ code = {
     }
 }
 
+[Tick]
+name = "Issue6TickReturn"
+interval_ms = 50
+code = {
+    $TickReturnCheck = 1
+    return
+    $TickReturnCheck = 999
+}
+
+[Hook]
+name = "Bug1LogLocalsHook"
+target = export("exe", "Test_Bug1LogLocals")
+on_enter = {
+    p = arg1 + 100
+}
+on_leave = {
+    a = 1
+    b = 5
+    c = 0x1a
+    log("Bug1Log: a={a} b={b} raw=0x{c:x} pre={c:#x} upper={c:X} preU={c:#X} p={p}")
+}
+
+[Hook]
+name = "SetBug3VarsHook"
+target = export("exe", "Test_SetBug3Vars")
+on_enter = {
+    $FeatureActive = arg1
+    $BigConstVar = (uint(arg2) & 0xFFFFFFFF) | (uint(arg3) << 32)
+}
+
+[Hook]
+name = "Bug3VarFilterHook"
+target = export("exe", "Test_VarFilterTarget")
+filter = $FeatureActive == 1
+on_enter = {
+    arg1 = arg1 + 100
+}
+
+[Hook]
+name = "Bug3BigConstFilterHook"
+target = export("exe", "Test_BigConstFilterTarget")
+filter = $BigConstVar == 0x100000005
+on_enter = {
+    arg1 = arg1 + 200
+}
+
+[Hook]
+name = "Bug3FloatFilterHook"
+target = export("exe", "Test_FloatFilterTarget")
+filter = $FloatFilterVar == 1.5
+on_enter = {
+    arg1 = arg1 + 300
+}
+
+[Hook]
+name = "Bug4LateHook"
+target = export("late_mod_test.dll", "Late_AddOne")
+filter = $FeatureActive == 1
+on_enter = {
+    arg1 = arg1 + 50
+}
+
+[Hook]
+name = "Issue5LexerHook"
+target = export("exe", "Test_Issue5Target")
+on_enter = { // opening comment with ; and }
+    s = "step 1; \"quoted\"; \\; end" // comment; with }
+    # hash comment; with }
+    arg1 = arg1 + 10; log("Issue5Multi: {s} a={arg1}")
+} // closing comment with }
+on_leave = { ret = ret + 1; log("Issue5Single: ok; \"q\"; \\; done") } // trailing }
+
+[Hook]
+name = "Issue6BareReturnHook"
+target = export("exe", "Test_BareReturn")
+on_enter = {
+    if (arg1 == 1) {
+        return
+    }
+    arg1 = arg1 + 100
+}
+on_leave = {
+    if (arg1 == 1) {
+        ret = ret + 3
+        return
+    }
+    if (arg1 == 102) {
+        return
+    }
+    ret = ret + 7
+}
+
+[Hook]
+name = "Issue6ReadTickCheckHook"
+target = export("exe", "Test_ReadTickReturnCheck")
+on_enter = {
+    return_val($TickReturnCheck)
+}
+
+[Hook]
+name = "FsStringProbeHook"
+target = export("exe", "Test_FsStringProbe")
+on_enter = {
+    u32[arg1 + 0] = file_exists("{mod_dir}\\mods\\audio\\01_alpha.wav")
+    u32[arg1 + 4] = file_exists("mods\\audio\\02_Beta.flac")
+    u32[arg1 + 8] = file_exists("mods\\audio\\nope.ogg")
+    u32[arg1 + 12] = dir_count("{mod_dir}\\mods\\audio", ".mp3,.ogg,.wav,.flac")
+    u32[arg1 + 16] = dir_count("mods\\audio", "wav")
+    u32[arg1 + 20] = dir_count("mods\\does_not_exist", ".wav")
+    u32[arg1 + 24] = str_eq(dir_entry("{mod_dir}\\mods\\audio", ".mp3,.ogg,.wav,.flac", 0), "01_alpha.wav")
+    u32[arg1 + 28] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 1), "02_Beta.flac")
+    u32[arg1 + 32] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 2), "03_gamma.WAV")
+    u32[arg1 + 36] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 3), "")
+    u32[arg1 + 40] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", -1), "")
+    u32[arg1 + 44] = str_eq(dir_entry("mods\\does_not_exist", ".wav", 0), "")
+    localSub = "audio"
+    s1 = str_concat("a", "_", "b", "_", 3)
+    s2 = str_fmt("{localSub}/{0}", $SelectedTrack)
+    s3 = str_fmt("{mod_dir}\\mods\\audio\\{0}", $SelectedTrack)
+    s4 = "hi"
+    s4 += "!" + "2"
+    u32[arg1 + 48] = str_eq(s1, "a_b_3") && str_eq(s2, "audio/01_alpha.wav") && (file_exists(s3) == 1) && str_eq(s4, "hi!2")
+    write_str(arg2, s2, arg3)
+    return_val(1)
+}
+
+[Hook]
+name = "AudioOpProbeHook"
+target = export("exe", "Test_AudioOp")
+on_enter = {
+    if (arg1 == 1) {
+        return_val(audio_play(arg2, str(arg3, 260), arg4, float(arg5), float(arg6) / 1000.0, float(arg7), float(arg8)))
+    }
+    if (arg1 == 2) {
+        return_val(audio_stop(arg2, float(arg4)))
+    }
+    if (arg1 == 3) {
+        return_val(audio_pause(arg2, float(arg4)))
+    }
+    if (arg1 == 4) {
+        return_val(audio_resume(arg2, float(arg4)))
+    }
+    if (arg1 == 5) {
+        return_val(audio_set_volume(arg2, float(arg4) / 1000.0, float(arg5)))
+    }
+    if (arg1 == 6) {
+        return_val(audio_is_playing(arg2))
+    }
+    return_val(0)
+}
+
 [HUD]
 name = "TestStatusHud"
 if = $HudEnabled == 1
@@ -237,5 +394,7 @@ widgets = {
     input_int("Player Shield", mem=u32[call(@PlayerPtrFn) + 0], min=0, max=9999, freeze=true)
     progress_bar("Shield Bar", cur=u32[call(@PlayerPtrFn) + 0], max=1000, color=0x55AAEE)
     label("Live Shield: {u32[call(@PlayerPtrFn) + 0]}")
+    file_combo("BGM Track", var=$SelectedTrack, dir="{mod_dir}\mods\audio", ext=".mp3,.ogg,.wav,.flac", none_label="Default")
+    file_combo("Missing Track", var=$MissingTrack, dir="{mod_dir}\mods\audio", ext=".mp3,.ogg,.wav,.flac", none_label="Default")
     button("Trigger Reload", on_click={ reload_mods() })
 }

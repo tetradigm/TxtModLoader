@@ -1349,6 +1349,7 @@ void Start(const GuiConfig& cfg) {
     if (cfg.showOnStartup) {
         g_menuOpen.store(true, std::memory_order_release);
         g_menuOpenedAtMs.store(GetTickCount64(), std::memory_order_release);
+        ui::NotifyMenuOpened();
     }
     ui::LoadGuiAppearance();
     if (!g_guiThread && cfg.enabled) {
@@ -1420,9 +1421,12 @@ bool IsMenuOpen() {
 }
 
 void SetMenuOpen(bool open) {
-    g_menuOpen.store(open, std::memory_order_release);
+    bool prev = g_menuOpen.exchange(open, std::memory_order_acq_rel);
     if (open) {
         g_menuOpenedAtMs.store(GetTickCount64(), std::memory_order_release);
+        if (!prev) {
+            ui::NotifyMenuOpened();
+        }
     }
 }
 

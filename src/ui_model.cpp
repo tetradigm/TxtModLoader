@@ -1,4 +1,5 @@
 #include "ui_model.h"
+#include "fs_utils.h"
 #include "logger.h"
 #include "mod_manager.h"
 #include "ui_engine.h"
@@ -25,6 +26,7 @@ vm::VarStore* g_vars = nullptr;
 std::vector<UiTab> g_tabs;
 std::vector<HudSection> g_huds;
 std::atomic<bool> g_hasAnyHudRegistered{false};
+std::atomic<uint64_t> g_menuOpenGen{1};
 std::vector<std::string> g_loadedMods;
 std::unordered_map<std::string, std::string> g_varOrigins; // lowercase var -> modFileLabel
 GuiAppearance g_appearance{};
@@ -165,6 +167,11 @@ std::vector<std::string> SplitWidgetArgs(const std::string& inner) {
             continue;
         }
         if (c == '"' || c == '\'') { inQ = true; qch = c; cur.push_back(c); continue; }
+        if (c == '#' || (c == '/' && i + 1 < inner.size() && inner[i + 1] == '/')) {
+            while (i < inner.size() && inner[i] != '\n') cur.push_back(inner[i++]);
+            if (i < inner.size()) cur.push_back('\n');
+            continue;
+        }
         if (c == '(') ++pDepth;
         else if (c == ')' && pDepth > 0) --pDepth;
         else if (c == '[') ++bDepth;
@@ -211,6 +218,10 @@ std::vector<std::string> ExtractWidgetCalls(const std::string& src) {
                 continue;
             }
             if (c == '"' || c == '\'') { inQ = true; qch = c; ++i; continue; }
+            if (c == '#' || (c == '/' && i + 1 < src.size() && src[i + 1] == '/')) {
+                while (i < src.size() && src[i] != '\n') ++i;
+                continue;
+            }
             if (c == '(') { ++pDepth; sawParen = true; ++i; continue; }
             if (c == ')') {
                 if (pDepth > 0) --pDepth;
@@ -456,6 +467,7 @@ bool ParseUiWidgetsBlock(
         else if (fn == "input_float") { w.kind = UiWidgetKind::InputFloat; w.minVal = -1e9; w.maxVal = 1e9; w.fmt = "%.3f"; }
         else if (fn == "input_text") { w.kind = UiWidgetKind::InputText; }
         else if (fn == "combo" || fn == "dropdown") { w.kind = UiWidgetKind::Combo; }
+        else if (fn == "file_combo" || fn == "file_dropdown") { w.kind = UiWidgetKind::FileCombo; }
         else if (fn == "button") { w.kind = UiWidgetKind::Button; }
         else if (fn == "progress_bar" || fn == "progressbar") { w.kind = UiWidgetKind::ProgressBar; }
         else {
@@ -525,6 +537,12 @@ bool ParseUiWidgetsBlock(
                     w.sameLineAfter = ParseBoolStr(v, false);
                 } else if (k == "if") {
                     if (!vm::CompileExpression(v, w.visibleIf, outError)) return false;
+                } else if (k == "dir") {
+                    w.fileDir = Unquote(v);
+                } else if (k == "ext") {
+                    w.fileExt = Unquote(v);
+                } else if (k == "none_label" || k == "none") {
+                    w.fileNoneLabel = Unquote(v);
                 } else if (k == "options") {
                     std::string optStr = Unquote(v);
                     std::istringstream iss(optStr);
@@ -549,6 +567,7 @@ bool ParseUiWidgetsBlock(
                         body = body.substr(1, body.size() - 2);
                     }
                     if (!vm::CompileProgram(body, w.onClick, outError)) return false;
+                    vm::BindProgram(w.onClick, g_vars, &w.symbols);
                 }
             } else {
                 if (positional == 0) {
@@ -822,6 +841,59 @@ void RenderSingleWidget(UiWidget& w, int widgetIdx) {
             if (!ok) uikit::EndDisabled();
             break;
         }
+
+        case UiWidgetKind::FileCombo: {
+            uint64_t curGen = g_menuOpenGen.load(std::memory_order_acquire);
+            if (!w.hasScannedFiles || w.cachedScanGen != curGen) {
+                w.cachedFiles = fsutil::ListMatchingFiles(w.fileDir, w.fileExt);
+                w.cachedScanGen = curGen;
+                w.hasScannedFiles = true;
+            }
+
+            vm::Value cur;
+            bool ok = ReadBindingValue(w.binding, cur);
+            std::string curStr = ok ? cur.AsString() : "";
+
+            std::vector<std::string> items;
+            items.reserve(w.cachedFiles.size() + 2);
+            items.push_back(w.fileNoneLabel.empty() ? "Default" : w.fileNoneLabel);
+            int selectedIdx = 0;
+            bool foundCur = curStr.empty();
+            for (size_t i = 0; i < w.cachedFiles.size(); ++i) {
+                items.push_back(w.cachedFiles[i]);
+                if (!curStr.empty() && EqualsIgnoreCase(w.cachedFiles[i], curStr)) {
+                    selectedIdx = static_cast<int>(i + 1);
+                    foundCur = true;
+                }
+            }
+            if (!foundCur) {
+                items.push_back("[Missing] " + curStr);
+                selectedIdx = static_cast<int>(items.size() - 1);
+            }
+
+            if (!ok) uikit::BeginDisabled();
+            uikit::SetNextItemWidth(220.0f);
+            int sel = selectedIdx;
+            if (uikit::Combo(w.label.c_str(), &sel, items)) {
+                if (sel == 0) {
+                    WriteBindingValue(w, vm::Value::MakeStr(""));
+                } else if (sel >= 1 && static_cast<size_t>(sel - 1) < w.cachedFiles.size()) {
+                    WriteBindingValue(w, vm::Value::MakeStr(w.cachedFiles[static_cast<size_t>(sel - 1)]));
+                }
+            }
+            attachTooltip();
+            uikit::SameLine();
+            if (uikit::Button("Refresh##fc")) {
+                w.cachedFiles = fsutil::ListMatchingFiles(w.fileDir, w.fileExt);
+                w.cachedScanGen = curGen;
+                w.hasScannedFiles = true;
+            }
+            if (uikit::IsItemHovered()) {
+                uikit::SetTooltip("Rescan folder");
+            }
+            if (!ok) uikit::EndDisabled();
+            break;
+        }
     }
 
     if (w.binding.kind == UiBinding::Kind::Memory && w.binding.canFreeze) {
@@ -1016,6 +1088,10 @@ void TickUiFreezes() {
             }
         }
     }
+}
+
+void NotifyMenuOpened() {
+    g_menuOpenGen.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool HasVisibleHud() {

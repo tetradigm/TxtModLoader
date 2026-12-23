@@ -1,4 +1,6 @@
 #include "expr.h"
+#include "audio_engine.h"
+#include "fs_utils.h"
 #include "logger.h"
 #include "mod_manager.h"
 
@@ -196,7 +198,7 @@ enum class TokKind {
     Shl, Shr,
     AndAnd, OrOr,
     Eq, Ne, Lt, Le, Gt, Ge,
-    KwIf, KwElse, KwWhile, KwTrue, KwFalse,
+    KwIf, KwElse, KwWhile, KwReturn, KwTrue, KwFalse,
 };
 
 struct Token {
@@ -241,6 +243,7 @@ std::vector<Token> Tokenize(const std::string& src, std::string& outErr) {
             ++i;
             std::string s;
             while (i < src.size() && src[i] != q) {
+                if (src[i] == '\n') ++line;
                 if (src[i] == '\\' && i + 1 < src.size()) {
                     char n = src[i + 1];
                     if (n == 'n') { s.push_back('\n'); i += 2; continue; }
@@ -311,6 +314,7 @@ std::vector<Token> Tokenize(const std::string& src, std::string& outErr) {
                 if (low == "if") toks.push_back({TokKind::KwIf, low, 0, 0.0, line});
                 else if (low == "else") toks.push_back({TokKind::KwElse, low, 0, 0.0, line});
                 else if (low == "while") toks.push_back({TokKind::KwWhile, low, 0, 0.0, line});
+                else if (low == "return") toks.push_back({TokKind::KwReturn, low, 0, 0.0, line});
                 else if (low == "true") toks.push_back({TokKind::KwTrue, low, 1, 0.0, line});
                 else if (low == "false") toks.push_back({TokKind::KwFalse, low, 0, 0.0, line});
                 else toks.push_back({TokKind::Ident, low, 0, 0.0, line});
@@ -409,7 +413,9 @@ enum class BuiltinId : uint8_t {
     Select, Pick, Va,
     Min, Max, Clamp, Abs, Round, Floor, Ceil,
     Int, UInt, Float, Double,
-    IsReadable, Str, WStr, StrEq, StrIContains, StrIEq, StrLen,
+    IsReadable, Str, WStr, StrEq, StrIContains, StrIEq, StrLen, StrConcat, StrFmt,
+    FileExists, DirCount, DirEntry,
+    AudioPlay, AudioStop, AudioPause, AudioResume, AudioSetVolume, AudioIsPlaying,
     TickMs, Buf, Alloc, Memcpy, Memset, Memcmp, WriteHex, WriteStr,
     Call, FCall, DCall,
     ReturnVal, FReturnVal, DReturnVal,
@@ -513,6 +519,17 @@ BuiltinId ParseBuiltinId(const std::string& name) {
     if (name == "str_icontains") return BuiltinId::StrIContains;
     if (name == "str_ieq") return BuiltinId::StrIEq;
     if (name == "str_len") return BuiltinId::StrLen;
+    if (name == "str_concat") return BuiltinId::StrConcat;
+    if (name == "str_fmt") return BuiltinId::StrFmt;
+    if (name == "file_exists") return BuiltinId::FileExists;
+    if (name == "dir_count") return BuiltinId::DirCount;
+    if (name == "dir_entry") return BuiltinId::DirEntry;
+    if (name == "audio_play") return BuiltinId::AudioPlay;
+    if (name == "audio_stop") return BuiltinId::AudioStop;
+    if (name == "audio_pause") return BuiltinId::AudioPause;
+    if (name == "audio_resume") return BuiltinId::AudioResume;
+    if (name == "audio_set_volume") return BuiltinId::AudioSetVolume;
+    if (name == "audio_is_playing") return BuiltinId::AudioIsPlaying;
     if (name == "tick_ms") return BuiltinId::TickMs;
     if (name == "buf") return BuiltinId::Buf;
     if (name == "alloc") return BuiltinId::Alloc;
@@ -585,6 +602,7 @@ struct StmtNode {
         ExprCall,
         If,
         While,
+        Return,
     };
     Kind kind = Kind::ExprCall;
     // AssignLVal
@@ -701,6 +719,20 @@ private:
             st->condExpr = cond;
             if (!ParseProgramStmts(st->thenBody, true)) return nullptr;
             if (!Match(TokKind::RBrace)) { MakeErr("expected '}' after while body"); return nullptr; }
+            return st;
+        }
+
+        if (Peek().kind == TokKind::KwReturn) {
+            Token retTok = Advance();
+            const Token& next = Peek();
+            if (next.kind == TokKind::LParen ||
+                (next.kind != TokKind::Eof && next.kind != TokKind::RBrace &&
+                 next.kind != TokKind::Semi && next.line == retTok.line)) {
+                MakeErr("bare 'return' exits only the script block and takes no value; use return_val(x), freturn_val(x), or dreturn_val(x) to return early from a hooked function");
+                return nullptr;
+            }
+            auto st = std::make_shared<StmtNode>();
+            st->kind = StmtNode::Kind::Return;
             return st;
         }
 
@@ -1025,6 +1057,9 @@ private:
             n->kind = ExprNode::Kind::Ident;
             n->name = id;
             return n;
+        }
+        if (t.kind == TokKind::KwReturn) {
+            return MakeErr("unexpected 'return' in expression; bare 'return' is a script-exit statement (use return_val(x) to return a value from a hooked function)");
         }
         return MakeErr("unexpected token '" + t.text + "'");
     }
@@ -1711,6 +1746,15 @@ bool ReadLocal(const ExecEnv& env, int32_t slot, const std::string& name, Value&
         out = env.fastLocals[slot];
         return true;
     }
+    if (env.fastLocals && env.fastLocalNames) {
+        size_t limit = std::min(env.fastLocalNames->size(), static_cast<size_t>(env.fastLocalCount));
+        for (size_t i = 0; i < limit; ++i) {
+            if ((*env.fastLocalNames)[i] == name) {
+                out = env.fastLocals[i];
+                return true;
+            }
+        }
+    }
     if (env.dynamicLocals) {
         auto it = env.dynamicLocals->find(name);
         if (it != env.dynamicLocals->end()) {
@@ -1719,6 +1763,45 @@ bool ReadLocal(const ExecEnv& env, int32_t slot, const std::string& name, Value&
         }
     }
     return false;
+}
+
+std::string FormatTemplateValue(const Value& v, const std::string& rawFmt) {
+    std::string fmt = Trim(rawFmt);
+    std::string lowFmt = ToLowerAscii(fmt);
+    char buf[64];
+    if (fmt == "x") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%llx", static_cast<unsigned long long>(v.AsUInt()));
+        return buf;
+    }
+    if (fmt == "X") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%llX", static_cast<unsigned long long>(v.AsUInt()));
+        return buf;
+    }
+    if (fmt == "#x") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llx", static_cast<unsigned long long>(v.AsUInt()));
+        return buf;
+    }
+    if (fmt == "#X") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llX", static_cast<unsigned long long>(v.AsUInt()));
+        return buf;
+    }
+    if (lowFmt == "hex") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%llX", static_cast<unsigned long long>(v.AsUInt()));
+        return buf;
+    }
+    if (lowFmt == "#hex") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llX", static_cast<unsigned long long>(v.AsUInt()));
+        return buf;
+    }
+    if (lowFmt == "f" || lowFmt == "float") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", v.AsFloat());
+        return buf;
+    }
+    if (lowFmt == "d" || lowFmt == "i") {
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%lld", static_cast<long long>(v.AsInt()));
+        return buf;
+    }
+    return v.AsString();
 }
 
 void WriteLocal(ExecEnv& env, int32_t slot, const std::string& name, const Value& v) {
@@ -1872,6 +1955,10 @@ Value EvalNode(const ExprNode* n, ExecEnv& env) {
                 return EvalNode(n->args[1 + clamped].get(), env);
             }
             if (bid == BuiltinId::SkipOriginal) {
+                if (env.isCallSite) {
+                    logger::LogError("skip_original() is invalid inside a call_site=true [Hook]; use return_val(0) instead");
+                    return Value::MakeInt(0);
+                }
                 env.skippedOriginal = true;
                 return Value::MakeInt(1);
             }
@@ -2014,6 +2101,109 @@ Value EvalNode(const ExprNode* n, ExecEnv& env) {
                 case BuiltinId::StrLen:
                     if (argc >= 1) return Value::MakeInt(static_cast<int64_t>(argv[0].AsString().size()));
                     break;
+                case BuiltinId::StrConcat: {
+                    std::string out;
+                    for (size_t i = 0; i < argc; ++i) {
+                        out += argv[i].AsString();
+                    }
+                    return Value::MakeStr(std::move(out));
+                }
+                case BuiltinId::StrFmt:
+                    if (argc >= 1) {
+                        if (n->compiledLogTmpl) {
+                            std::string out;
+                            out.reserve(64);
+                            for (const auto& seg : n->compiledLogTmpl->segments) {
+                                if (!seg.isExpr) {
+                                    out += seg.text;
+                                } else {
+                                    Value v;
+                                    bool resolved = false;
+                                    if (seg.argIdx >= 0 && static_cast<size_t>(seg.argIdx) + 1 < argc) {
+                                        v = argv[static_cast<size_t>(seg.argIdx) + 1];
+                                        resolved = true;
+                                    } else if (!seg.expr.empty()) {
+                                        v = EvalNode(seg.expr.root.get(), env);
+                                        resolved = true;
+                                    }
+                                    if (resolved) {
+                                        out += FormatTemplateValue(v, seg.text);
+                                    }
+                                }
+                            }
+                            return Value::MakeStr(std::move(out));
+                        } else {
+                            std::string tmpl = argv[0].AsString();
+                            std::vector<Value> rest(argv + 1, argv + argc);
+                            return Value::MakeStr(FormatInterpolated(tmpl, env, &rest));
+                        }
+                    }
+                    return Value::MakeStr("");
+                case BuiltinId::FileExists:
+                    if (argc >= 1) {
+                        return Value::MakeInt(fsutil::FileExists(argv[0].AsString()) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::DirCount:
+                    if (argc >= 1) {
+                        std::string ext = (argc >= 2) ? argv[1].AsString() : "";
+                        return Value::MakeInt(static_cast<int64_t>(fsutil::CountMatchingFiles(argv[0].AsString(), ext)));
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::DirEntry:
+                    if (argc >= 3) {
+                        return Value::MakeStr(fsutil::GetMatchingFileAt(argv[0].AsString(), argv[1].AsString(), argv[2].AsInt()));
+                    } else if (argc == 2) {
+                        return Value::MakeStr(fsutil::GetMatchingFileAt(argv[0].AsString(), "", argv[1].AsInt()));
+                    }
+                    return Value::MakeStr("");
+                case BuiltinId::AudioPlay:
+                    if (argc >= 2) {
+                        int ch = static_cast<int>(argv[0].AsInt());
+                        std::string path = argv[1].AsString();
+                        bool loop = (argc >= 3) ? argv[2].AsBool() : false;
+                        double fadeMs = (argc >= 4) ? argv[3].AsFloat() : 0.0;
+                        double vol = (argc >= 5) ? argv[4].AsFloat() : 1.0;
+                        double loopStartMs = (argc >= 6) ? argv[5].AsFloat() : -1.0;
+                        double loopEndMs = (argc >= 7) ? argv[6].AsFloat() : -1.0;
+                        return Value::MakeInt(audio::Play(ch, path, loop, fadeMs, vol, loopStartMs, loopEndMs) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::AudioStop:
+                    if (argc >= 1) {
+                        int ch = static_cast<int>(argv[0].AsInt());
+                        double fadeMs = (argc >= 2) ? argv[1].AsFloat() : 0.0;
+                        return Value::MakeInt(audio::Stop(ch, fadeMs) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::AudioPause:
+                    if (argc >= 1) {
+                        int ch = static_cast<int>(argv[0].AsInt());
+                        double fadeMs = (argc >= 2) ? argv[1].AsFloat() : 0.0;
+                        return Value::MakeInt(audio::Pause(ch, fadeMs) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::AudioResume:
+                    if (argc >= 1) {
+                        int ch = static_cast<int>(argv[0].AsInt());
+                        double fadeMs = (argc >= 2) ? argv[1].AsFloat() : 0.0;
+                        return Value::MakeInt(audio::Resume(ch, fadeMs) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::AudioSetVolume:
+                    if (argc >= 2) {
+                        int ch = static_cast<int>(argv[0].AsInt());
+                        double vol = argv[1].AsFloat();
+                        double fadeMs = (argc >= 3) ? argv[2].AsFloat() : 0.0;
+                        return Value::MakeInt(audio::SetVolume(ch, vol, fadeMs) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
+                case BuiltinId::AudioIsPlaying:
+                    if (argc >= 1) {
+                        int ch = static_cast<int>(argv[0].AsInt());
+                        return Value::MakeInt(audio::IsPlaying(ch) ? 1 : 0);
+                    }
+                    return Value::MakeInt(0);
                 case BuiltinId::TickMs:
                     return Value::MakeUInt(GetTickCount64());
                 case BuiltinId::Buf:
@@ -2137,6 +2327,17 @@ Value EvalNode(const ExprNode* n, ExecEnv& env) {
 #endif
                         env.returnedEarly = true;
                         return retV;
+                    } else if (env.leave) {
+                        Value retV = (argc == 0) ? Value::MakeInt(0) : argv[0];
+                        if (bid == BuiltinId::FReturnVal) {
+                            WriteRegById(RegId::Fret, env, retV);
+                        } else if (bid == BuiltinId::DReturnVal) {
+                            WriteRegById(RegId::Dret, env, retV);
+                        } else {
+                            WriteRegById(RegId::Ret, env, retV);
+                        }
+                        env.returnedEarly = true;
+                        return retV;
                     }
                     break;
                 case BuiltinId::Jump:
@@ -2170,19 +2371,7 @@ Value EvalNode(const ExprNode* n, ExecEnv& env) {
                                         resolved = true;
                                     }
                                     if (resolved) {
-                                        char buf[64];
-                                        if (seg.text == "x" || seg.text == "hex") {
-                                            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llX", static_cast<unsigned long long>(v.AsUInt()));
-                                            out += buf;
-                                        } else if (seg.text == "f" || seg.text == "float") {
-                                            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", v.AsFloat());
-                                            out += buf;
-                                        } else if (seg.text == "d" || seg.text == "i") {
-                                            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%lld", static_cast<long long>(v.AsInt()));
-                                            out += buf;
-                                        } else {
-                                            out += v.AsString();
-                                        }
+                                        out += FormatTemplateValue(v, seg.text);
                                     }
                                 }
                             }
@@ -2206,6 +2395,9 @@ Value EvalNode(const ExprNode* n, ExecEnv& env) {
 
 Value CombineAssign(TokKind op, const Value& cur, const Value& rhs) {
     if (op == TokKind::Assign) return rhs;
+    if (op == TokKind::AddAssign && (cur.kind == Value::Kind::Str || rhs.kind == Value::Kind::Str)) {
+        return Value::MakeStr(cur.AsString() + rhs.AsString());
+    }
     bool isF = (cur.kind == Value::Kind::Float || rhs.kind == Value::Kind::Float);
     if (isF) {
         double a = cur.AsFloat(), b = rhs.AsFloat();
@@ -2231,8 +2423,12 @@ Value CombineAssign(TokKind op, const Value& cur, const Value& rhs) {
 
 void ExecStmts(const std::vector<std::shared_ptr<StmtNode>>& stmts, ExecEnv& env) {
     for (const auto& st : stmts) {
-        if (env.returnedEarly || env.customJumpTarget != 0) break;
+        if (env.scriptReturned || env.returnedEarly || env.customJumpTarget != 0) break;
         switch (st->kind) {
+            case StmtNode::Kind::Return:
+                env.scriptReturned = true;
+                return;
+
             case StmtNode::Kind::ExprCall:
                 EvalNode(st->valueExpr.get(), env);
                 break;
@@ -2293,7 +2489,7 @@ void ExecStmts(const std::vector<std::shared_ptr<StmtNode>>& stmts, ExecEnv& env
                 int iter = 0;
                 while (iter < kMaxLoopIter && EvalNode(st->condExpr.get(), env).AsBool()) {
                     ExecStmts(st->thenBody, env);
-                    if (env.returnedEarly || env.customJumpTarget != 0) break;
+                    if (env.scriptReturned || env.returnedEarly || env.customJumpTarget != 0) break;
                     ++iter;
                 }
                 break;
@@ -2302,11 +2498,17 @@ void ExecStmts(const std::vector<std::shared_ptr<StmtNode>>& stmts, ExecEnv& env
     }
 }
 
+std::shared_ptr<CompiledTemplate> CompileTemplateWithLocals(
+    const std::string& tmpl,
+    VarStore* vars,
+    const mem::SymbolTable* syms,
+    std::unordered_map<std::string, uint32_t>* localMap);
+
 void BindExprNode(
     const std::shared_ptr<ExprNode>& n,
     VarStore* vars,
     const mem::SymbolTable* syms,
-    std::unordered_map<std::string, uint32_t>& localMap) {
+    std::unordered_map<std::string, uint32_t>* localMap) {
     if (!n) return;
     switch (n->kind) {
         case ExprNode::Kind::Var:
@@ -2333,8 +2535,8 @@ void BindExprNode(
         }
         case ExprNode::Kind::Ident:
             n->regId = ParseRegId(n->name);
-            if (n->regId == RegId::None) {
-                auto [it, inserted] = localMap.emplace(n->name, static_cast<uint32_t>(localMap.size()));
+            if (n->regId == RegId::None && localMap) {
+                auto [it, inserted] = localMap->emplace(n->name, static_cast<uint32_t>(localMap->size()));
                 n->localSlot = static_cast<int32_t>(it->second);
                 (void)inserted;
             }
@@ -2352,9 +2554,9 @@ void BindExprNode(
             for (const auto& a : n->args) {
                 BindExprNode(a, vars, syms, localMap);
             }
-            if (n->builtinId == BuiltinId::Log && !n->args.empty() &&
+            if ((n->builtinId == BuiltinId::Log || n->builtinId == BuiltinId::StrFmt) && !n->args.empty() &&
                 n->args[0]->kind == ExprNode::Kind::Literal && n->args[0]->lit.kind == Value::Kind::Str) {
-                n->compiledLogTmpl = CompileTemplate(n->args[0]->lit.s, vars, syms);
+                n->compiledLogTmpl = CompileTemplateWithLocals(n->args[0]->lit.s, vars, syms, localMap);
             }
             break;
         default:
@@ -2370,11 +2572,13 @@ void BindStmtList(
     for (const auto& st : stmts) {
         if (!st) continue;
         switch (st->kind) {
+            case StmtNode::Kind::Return:
+                break;
             case StmtNode::Kind::ExprCall:
-                BindExprNode(st->valueExpr, vars, syms, localMap);
+                BindExprNode(st->valueExpr, vars, syms, &localMap);
                 break;
             case StmtNode::Kind::AssignLVal:
-                BindExprNode(st->valueExpr, vars, syms, localMap);
+                BindExprNode(st->valueExpr, vars, syms, &localMap);
                 if (st->lvalKind == StmtNode::LValKind::GlobalVar) {
                     if (vars) st->lvalVarSlot = vars->GetOrCreateSlot(st->lvalName);
                 } else if (st->lvalKind == StmtNode::LValKind::LocalOrReg) {
@@ -2385,12 +2589,12 @@ void BindStmtList(
                         (void)inserted;
                     }
                 } else if (st->lvalKind == StmtNode::LValKind::MemDeref) {
-                    BindExprNode(st->addrExpr, vars, syms, localMap);
+                    BindExprNode(st->addrExpr, vars, syms, &localMap);
                 }
                 break;
             case StmtNode::Kind::If:
             case StmtNode::Kind::While:
-                BindExprNode(st->condExpr, vars, syms, localMap);
+                BindExprNode(st->condExpr, vars, syms, &localMap);
                 BindStmtList(st->thenBody, vars, syms, localMap);
                 BindStmtList(st->elseBody, vars, syms, localMap);
                 break;
@@ -2398,64 +2602,38 @@ void BindStmtList(
     }
 }
 
-} // namespace
-
-Value EvalExpr(const CompiledExpr& expr, ExecEnv& env) {
-    return EvalNode(expr.root.get(), env);
-}
-
-void ExecProgram(const Program& prog, ExecEnv& env) {
-    if (env.fastLocals == nullptr && prog.localCount > 0) {
-        Value smallLocals[16];
-        std::vector<Value> bigLocals;
-        Value* ptr = smallLocals;
-        if (prog.localCount > 16) {
-            bigLocals.resize(prog.localCount);
-            ptr = bigLocals.data();
+bool ExprUsesSkipOriginal(const ExprNode* n) {
+    if (!n) return false;
+    if (n->kind == ExprNode::Kind::BuiltinCall) {
+        BuiltinId bid = (n->builtinId != BuiltinId::Unknown) ? n->builtinId : ParseBuiltinId(n->name);
+        if (bid == BuiltinId::SkipOriginal) return true;
+        for (const auto& a : n->args) {
+            if (ExprUsesSkipOriginal(a.get())) return true;
         }
-        env.fastLocals = ptr;
-        env.fastLocalCount = prog.localCount;
-        ExecStmts(prog.stmts, env);
-        env.fastLocals = nullptr;
-        env.fastLocalCount = 0;
-        return;
+        return false;
     }
-    ExecStmts(prog.stmts, env);
+    return ExprUsesSkipOriginal(n->lhs.get()) || ExprUsesSkipOriginal(n->rhs.get());
 }
 
-void BindExpression(CompiledExpr& expr, VarStore* vars, const mem::SymbolTable* syms) {
-    std::unordered_map<std::string, uint32_t> localMap;
-    BindExprNode(expr.root, vars, syms, localMap);
-}
-
-void BindProgram(Program& prog, VarStore* vars, const mem::SymbolTable* syms) {
-    std::unordered_map<std::string, uint32_t> localMap;
-    BindStmtList(prog.stmts, vars, syms, localMap);
-    prog.localCount = static_cast<uint32_t>(localMap.size());
-    prog.localNames.resize(prog.localCount);
-    for (const auto& kv : localMap) {
-        prog.localNames[kv.second] = kv.first;
+bool StmtsUseSkipOriginal(const std::vector<std::shared_ptr<StmtNode>>& stmts) {
+    for (const auto& st : stmts) {
+        if (!st) continue;
+        if (ExprUsesSkipOriginal(st->addrExpr.get()) ||
+            ExprUsesSkipOriginal(st->valueExpr.get()) ||
+            ExprUsesSkipOriginal(st->condExpr.get()) ||
+            StmtsUseSkipOriginal(st->thenBody) ||
+            StmtsUseSkipOriginal(st->elseBody)) {
+            return true;
+        }
     }
+    return false;
 }
 
-void BindHookPrograms(Program& onEnter, Program& onLeave, VarStore* vars, const mem::SymbolTable* syms) {
-    std::unordered_map<std::string, uint32_t> localMap;
-    BindStmtList(onEnter.stmts, vars, syms, localMap);
-    BindStmtList(onLeave.stmts, vars, syms, localMap);
-    uint32_t count = static_cast<uint32_t>(localMap.size());
-    onEnter.localCount = count;
-    onLeave.localCount = count;
-    onEnter.localNames.resize(count);
-    for (const auto& kv : localMap) {
-        onEnter.localNames[kv.second] = kv.first;
-    }
-    onLeave.localNames = onEnter.localNames;
-}
-
-std::shared_ptr<CompiledTemplate> CompileTemplate(
+std::shared_ptr<CompiledTemplate> CompileTemplateWithLocals(
     const std::string& tmpl,
     VarStore* vars,
-    const mem::SymbolTable* syms) {
+    const mem::SymbolTable* syms,
+    std::unordered_map<std::string, uint32_t>* localMap) {
     auto ct = std::make_shared<CompiledTemplate>();
     std::string litBuf;
     auto flushLit = [&]() {
@@ -2510,7 +2688,16 @@ std::shared_ptr<CompiledTemplate> CompileTemplate(
                 }
                 if (colon != std::string::npos) {
                     exprStr = Trim(inner.substr(0, colon));
-                    fmt = ToLowerAscii(Trim(inner.substr(colon + 1)));
+                    fmt = Trim(inner.substr(colon + 1));
+                }
+
+                if ((!localMap || localMap->find(ToLowerAscii(exprStr)) == localMap->end()) &&
+                    (EqualsIgnoreCase(exprStr, "mod_dir") ||
+                     EqualsIgnoreCase(exprStr, "dll_dir") ||
+                     EqualsIgnoreCase(exprStr, "exe_dir"))) {
+                    litBuf += fsutil::ExpandPathMacros("{" + exprStr + "}");
+                    i = close;
+                    continue;
                 }
 
                 int32_t argIdx = -1;
@@ -2524,7 +2711,7 @@ std::shared_ptr<CompiledTemplate> CompileTemplate(
                 CompiledExpr ce;
                 std::string err;
                 if (argIdx >= 0 || CompileExpression(exprStr, ce, err)) {
-                    if (!ce.empty()) BindExpression(ce, vars, syms);
+                    if (!ce.empty()) BindExprNode(ce.root, vars, syms, localMap);
                     flushLit();
                     CompiledTemplate::Segment seg;
                     seg.isExpr = true;
@@ -2541,6 +2728,72 @@ std::shared_ptr<CompiledTemplate> CompileTemplate(
     }
     flushLit();
     return ct;
+}
+
+} // namespace
+
+Value EvalExpr(const CompiledExpr& expr, ExecEnv& env) {
+    return EvalNode(expr.root.get(), env);
+}
+
+void ExecProgram(const Program& prog, ExecEnv& env) {
+    if (env.fastLocals == nullptr && prog.localCount > 0) {
+        Value smallLocals[16];
+        std::vector<Value> bigLocals;
+        Value* ptr = smallLocals;
+        if (prog.localCount > 16) {
+            bigLocals.resize(prog.localCount);
+            ptr = bigLocals.data();
+        }
+        env.fastLocals = ptr;
+        env.fastLocalNames = &prog.localNames;
+        env.fastLocalCount = prog.localCount;
+        ExecStmts(prog.stmts, env);
+        env.fastLocals = nullptr;
+        env.fastLocalNames = nullptr;
+        env.fastLocalCount = 0;
+        return;
+    }
+    ExecStmts(prog.stmts, env);
+}
+
+void BindExpression(CompiledExpr& expr, VarStore* vars, const mem::SymbolTable* syms) {
+    BindExprNode(expr.root, vars, syms, nullptr);
+}
+
+void BindProgram(Program& prog, VarStore* vars, const mem::SymbolTable* syms) {
+    std::unordered_map<std::string, uint32_t> localMap;
+    BindStmtList(prog.stmts, vars, syms, localMap);
+    prog.localCount = static_cast<uint32_t>(localMap.size());
+    prog.localNames.resize(prog.localCount);
+    for (const auto& kv : localMap) {
+        prog.localNames[kv.second] = kv.first;
+    }
+}
+
+void BindHookPrograms(Program& onEnter, Program& onLeave, VarStore* vars, const mem::SymbolTable* syms) {
+    std::unordered_map<std::string, uint32_t> localMap;
+    BindStmtList(onEnter.stmts, vars, syms, localMap);
+    BindStmtList(onLeave.stmts, vars, syms, localMap);
+    uint32_t count = static_cast<uint32_t>(localMap.size());
+    onEnter.localCount = count;
+    onLeave.localCount = count;
+    onEnter.localNames.resize(count);
+    for (const auto& kv : localMap) {
+        onEnter.localNames[kv.second] = kv.first;
+    }
+    onLeave.localNames = onEnter.localNames;
+}
+
+bool ProgramUsesSkipOriginal(const Program& prog) {
+    return StmtsUseSkipOriginal(prog.stmts);
+}
+
+std::shared_ptr<CompiledTemplate> CompileTemplate(
+    const std::string& tmpl,
+    VarStore* vars,
+    const mem::SymbolTable* syms) {
+    return CompileTemplateWithLocals(tmpl, vars, syms, nullptr);
 }
 
 std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std::vector<Value>* indexedArgs) {
@@ -2590,7 +2843,7 @@ std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std:
                 }
                 if (colon != std::string::npos) {
                     exprStr = Trim(inner.substr(0, colon));
-                    fmt = ToLowerAscii(Trim(inner.substr(colon + 1)));
+                    fmt = Trim(inner.substr(colon + 1));
                 }
 
                 Value v;
@@ -2603,6 +2856,13 @@ std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std:
                         resolved = true;
                     }
                 }
+                if (!resolved &&
+                    (EqualsIgnoreCase(exprStr, "mod_dir") ||
+                     EqualsIgnoreCase(exprStr, "dll_dir") ||
+                     EqualsIgnoreCase(exprStr, "exe_dir"))) {
+                    v = Value::MakeStr(fsutil::ExpandPathMacros("{" + exprStr + "}"));
+                    resolved = true;
+                }
                 if (!resolved) {
                     CompiledExpr ce;
                     std::string err;
@@ -2612,19 +2872,7 @@ std::string FormatInterpolated(const std::string& tmpl, ExecEnv& env, const std:
                     }
                 }
                 if (resolved) {
-                    char buf[64];
-                    if (fmt == "x" || fmt == "hex") {
-                        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llX", static_cast<unsigned long long>(v.AsUInt()));
-                        out += buf;
-                    } else if (fmt == "f" || fmt == "float") {
-                        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", v.AsFloat());
-                        out += buf;
-                    } else if (fmt == "d" || fmt == "i") {
-                        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%lld", static_cast<long long>(v.AsInt()));
-                        out += buf;
-                    } else {
-                        out += v.AsString();
-                    }
+                    out += FormatTemplateValue(v, fmt);
                     i = close;
                     continue;
                 }
@@ -2739,19 +2987,7 @@ std::string EvalCompiledTemplateStr(const CompiledTemplate& ct, ExecEnv& env) {
             out += seg.text;
         } else if (!seg.expr.empty()) {
             Value v = EvalNode(seg.expr.root.get(), env);
-            char buf[64];
-            if (seg.text == "x" || seg.text == "hex") {
-                _snprintf_s(buf, sizeof(buf), _TRUNCATE, "0x%llX", static_cast<unsigned long long>(v.AsUInt()));
-                out += buf;
-            } else if (seg.text == "f" || seg.text == "float") {
-                _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.4f", v.AsFloat());
-                out += buf;
-            } else if (seg.text == "d" || seg.text == "i") {
-                _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%lld", static_cast<long long>(v.AsInt()));
-                out += buf;
-            } else {
-                out += v.AsString();
-            }
+            out += FormatTemplateValue(v, seg.text);
         }
     }
     return out;
@@ -2817,34 +3053,23 @@ bool TryEmitNativeFilterStub(
     outWritten = 0;
     if (filter.empty() || !cave || maxBytes < 64) return false;
 
+    static_assert(offsetof(VarLiveSlot, iVal) < 128 && offsetof(VarLiveSlot, kind) < 128,
+                  "VarLiveSlot offsets must fit in disp8");
+
     std::vector<const ExprNode*> clauses;
     if (!FlattenAndClauses(filter.root.get(), clauses) || clauses.empty()) return false;
 
-    uint8_t buf[256];
-    if (maxBytes > sizeof(buf)) maxBytes = sizeof(buf);
-    size_t p = 0;
-    const uintptr_t caveVa = reinterpret_cast<uintptr_t>(cave);
-    std::vector<size_t> missRelPatches;
+    struct ParsedClause {
+        const ExprNode* lhs = nullptr;
+        bool isVar = false;
+        VarLiveSlot* slot = nullptr;
+        uint8_t hwReg = 0;
+        bool is32 = false;
+        TokKind cmpOp = TokKind::Ne;
+        int64_t immVal = 0;
+        uint8_t cc = 0;
+    };
 
-    auto emitU32 = [&](uint32_t v) {
-        if (p + 4 > maxBytes) return false;
-        std::memcpy(buf + p, &v, 4);
-        p += 4;
-        return true;
-    };
-    auto emitU64 = [&](uint64_t v) {
-        if (p + 8 > maxBytes) return false;
-        std::memcpy(buf + p, &v, 8);
-        p += 8;
-        return true;
-    };
-    auto emitInvJcc = [&](uint8_t cc) {
-        if (p + 6 > maxBytes) return false;
-        buf[p++] = 0x0F;
-        buf[p++] = static_cast<uint8_t>(0x80 | cc);
-        missRelPatches.push_back(p);
-        return emitU32(0);
-    };
     auto invSignedCc = [](TokKind op, uint8_t& cc) -> bool {
         switch (op) {
             case TokKind::Eq: cc = 0x5; return true; // jne
@@ -2867,100 +3092,223 @@ bool TryEmitNativeFilterStub(
             default: return false;
         }
     };
+    auto flipCmpOp = [](TokKind op) -> TokKind {
+        switch (op) {
+            case TokKind::Lt: return TokKind::Gt;
+            case TokKind::Le: return TokKind::Ge;
+            case TokKind::Gt: return TokKind::Lt;
+            case TokKind::Ge: return TokKind::Le;
+            default: return op;
+        }
+    };
 
-    buf[p++] = 0x9C; // pushfq
+    std::vector<ParsedClause> parsed;
+    parsed.reserve(clauses.size());
+    uint16_t usedRegsMask = 0;
+    bool needScratchA = false;
+    bool needScratchB = false;
 
     for (const ExprNode* cl : clauses) {
-        const ExprNode* lhs = nullptr;
-        TokKind cmpOp = TokKind::Ne;
-        int64_t immVal = 0;
-
+        ParsedClause pc;
         if (cl->kind == ExprNode::Kind::Var) {
-            lhs = cl;
-            cmpOp = TokKind::Ne;
-            immVal = 0;
+            pc.lhs = cl;
+            pc.cmpOp = TokKind::Ne;
+            pc.immVal = 0;
         } else if (cl->kind == ExprNode::Kind::Unary && cl->op == TokKind::Bang && cl->lhs &&
                    cl->lhs->kind == ExprNode::Kind::Var) {
-            lhs = cl->lhs.get();
-            cmpOp = TokKind::Eq;
-            immVal = 0;
+            pc.lhs = cl->lhs.get();
+            pc.cmpOp = TokKind::Eq;
+            pc.immVal = 0;
         } else if (cl->kind == ExprNode::Kind::Binary && cl->lhs && cl->rhs &&
                    cl->rhs->kind == ExprNode::Kind::Literal && cl->rhs->lit.kind == Value::Kind::Int) {
-            lhs = cl->lhs.get();
-            cmpOp = cl->op;
-            immVal = cl->rhs->lit.i;
+            pc.lhs = cl->lhs.get();
+            pc.cmpOp = cl->op;
+            pc.immVal = cl->rhs->lit.i;
+        } else if (cl->kind == ExprNode::Kind::Binary && cl->lhs && cl->rhs &&
+                   cl->lhs->kind == ExprNode::Kind::Literal && cl->lhs->lit.kind == Value::Kind::Int) {
+            pc.lhs = cl->rhs.get();
+            pc.cmpOp = flipCmpOp(cl->op);
+            pc.immVal = cl->lhs->lit.i;
         } else {
             return false;
         }
 
-        if (immVal < INT32_MIN || immVal > INT32_MAX) return false;
-        int32_t imm32 = static_cast<int32_t>(immVal);
-
-        if (lhs->kind == ExprNode::Kind::Ident) {
-            RegId rid = (lhs->regId != RegId::None) ? lhs->regId : ParseRegId(lhs->name);
-            uint8_t hwReg = 0;
-            bool is32 = false;
-            if (!MapRegIdForNativeFilter(rid, hwReg, is32)) return false;
-            if (is32 && imm32 < 0) return false;
-
-            uint8_t cc = 0;
-            if (is32 ? !invUnsignedCc(cmpOp, cc) : !invSignedCc(cmpOp, cc)) return false;
-
-            bool shortImm = (imm32 >= -128 && imm32 <= 127);
-            uint8_t rex = static_cast<uint8_t>((is32 ? 0x40 : 0x48) | ((hwReg & 8) ? 1 : 0));
-            if (rex != 0x40) {
-                if (p + 1 > maxBytes) return false;
-                buf[p++] = rex;
-            }
-            if (p + 2 + (shortImm ? 1 : 4) > maxBytes) return false;
-            buf[p++] = shortImm ? 0x83 : 0x81;
-            buf[p++] = static_cast<uint8_t>(0xF8 | (hwReg & 7));
-            if (shortImm) {
-                buf[p++] = static_cast<uint8_t>(static_cast<int8_t>(imm32));
+        if (pc.lhs->kind == ExprNode::Kind::Ident) {
+            RegId rid = (pc.lhs->regId != RegId::None) ? pc.lhs->regId : ParseRegId(pc.lhs->name);
+            if (rid == RegId::Rsp || rid == RegId::Esp) return false;
+            if (!MapRegIdForNativeFilter(rid, pc.hwReg, pc.is32)) return false;
+            if (pc.is32) {
+                if (pc.immVal < 0 || pc.immVal > 0xFFFFFFFFLL) return false;
+                if (!invUnsignedCc(pc.cmpOp, pc.cc)) return false;
             } else {
-                if (!emitU32(static_cast<uint32_t>(imm32))) return false;
+                if (!invSignedCc(pc.cmpOp, pc.cc)) return false;
+                if (pc.immVal < INT32_MIN || pc.immVal > INT32_MAX) {
+                    needScratchA = true;
+                }
             }
-            if (!emitInvJcc(cc)) return false;
-        } else if (lhs->kind == ExprNode::Kind::Var) {
-            VarLiveSlot* slot = lhs->varSlot ? lhs->varSlot : (vars ? vars->GetOrCreateSlot(lhs->name) : nullptr);
-            if (!slot) return false;
-            uint8_t cc = 0;
-            if (!invSignedCc(cmpOp, cc)) return false;
-
-            uintptr_t kindAddr = reinterpret_cast<uintptr_t>(slot) + offsetof(VarLiveSlot, kind);
-            uintptr_t valAddr = reinterpret_cast<uintptr_t>(slot) + offsetof(VarLiveSlot, iVal);
-            intptr_t kindDisp = static_cast<intptr_t>(kindAddr) - static_cast<intptr_t>(caveVa + p + 7);
-            if (kindDisp < INT32_MIN || kindDisp > INT32_MAX) return false;
-            if (p + 7 > maxBytes) return false;
-            buf[p++] = 0x80; // cmp byte ptr [rip + disp32], 0
-            buf[p++] = 0x3D;
-            if (!emitU32(static_cast<uint32_t>(static_cast<int32_t>(kindDisp)))) return false;
-            buf[p++] = 0x00;
-            if (!emitInvJcc(0x5)) return false; // jne .miss
-
-            bool shortImm = (imm32 >= -128 && imm32 <= 127);
-            size_t instrLen = shortImm ? 8 : 11;
-            intptr_t valDisp = static_cast<intptr_t>(valAddr) - static_cast<intptr_t>(caveVa + p + instrLen);
-            if (valDisp < INT32_MIN || valDisp > INT32_MAX) return false;
-            if (p + instrLen > maxBytes) return false;
-            buf[p++] = 0x48;
-            buf[p++] = shortImm ? 0x83 : 0x81;
-            buf[p++] = 0x3D;
-            if (!emitU32(static_cast<uint32_t>(static_cast<int32_t>(valDisp)))) return false;
-            if (shortImm) {
-                buf[p++] = static_cast<uint8_t>(static_cast<int8_t>(imm32));
-            } else {
-                if (!emitU32(static_cast<uint32_t>(imm32))) return false;
+            usedRegsMask |= static_cast<uint16_t>(1u << pc.hwReg);
+        } else if (pc.lhs->kind == ExprNode::Kind::Var) {
+            pc.isVar = true;
+            pc.slot = pc.lhs->varSlot ? pc.lhs->varSlot : (vars ? vars->GetOrCreateSlot(pc.lhs->name) : nullptr);
+            if (!pc.slot) return false;
+            // Guardrail 3: fall back cleanly to native_filter=0 for float or string slots.
+            if (pc.slot->kind.load(std::memory_order_acquire) != 0) return false;
+            if (!invSignedCc(pc.cmpOp, pc.cc)) return false;
+            needScratchA = true;
+            if (pc.immVal < INT32_MIN || pc.immVal > INT32_MAX) {
+                needScratchB = true;
             }
-            if (!emitInvJcc(cc)) return false;
         } else {
             return false;
+        }
+
+        parsed.push_back(pc);
+    }
+
+    // Choose scratch registers from volatile GPRs first, skipping RSP(4) and R12(12)
+    // (avoiding SIB bytes) and any register referenced by filter clauses.
+    static constexpr uint8_t kScratchCandidates[] = {11, 10, 0, 1, 2, 8, 9, 3, 6, 7, 5, 13, 14, 15};
+    uint8_t scratchA = 0xFF;
+    uint8_t scratchB = 0xFF;
+    if (needScratchA) {
+        for (uint8_t r : kScratchCandidates) {
+            if ((usedRegsMask & (1u << r)) == 0) { scratchA = r; break; }
+        }
+        if (scratchA == 0xFF) return false;
+    }
+    if (needScratchB) {
+        for (uint8_t r : kScratchCandidates) {
+            if (r != scratchA && (usedRegsMask & (1u << r)) == 0) { scratchB = r; break; }
+        }
+        if (scratchB == 0xFF) return false;
+    }
+
+    uint8_t buf[384];
+    if (maxBytes > sizeof(buf)) maxBytes = sizeof(buf);
+    size_t p = 0;
+    const uintptr_t caveVa = reinterpret_cast<uintptr_t>(cave);
+    std::vector<size_t> missRelPatches;
+
+    auto emitU8 = [&](uint8_t v) {
+        if (p + 1 > maxBytes) return false;
+        buf[p++] = v;
+        return true;
+    };
+    auto emitU32 = [&](uint32_t v) {
+        if (p + 4 > maxBytes) return false;
+        std::memcpy(buf + p, &v, 4);
+        p += 4;
+        return true;
+    };
+    auto emitU64 = [&](uint64_t v) {
+        if (p + 8 > maxBytes) return false;
+        std::memcpy(buf + p, &v, 8);
+        p += 8;
+        return true;
+    };
+    auto emitPush = [&](uint8_t r) {
+        if (r >= 8 && !emitU8(0x41)) return false;
+        return emitU8(static_cast<uint8_t>(0x50 | (r & 7)));
+    };
+    auto emitPop = [&](uint8_t r) {
+        if (r >= 8 && !emitU8(0x41)) return false;
+        return emitU8(static_cast<uint8_t>(0x58 | (r & 7)));
+    };
+    auto emitMovRegImm64 = [&](uint8_t r, uint64_t imm) {
+        if (!emitU8(static_cast<uint8_t>(0x48 | ((r >= 8) ? 1 : 0)))) return false;
+        if (!emitU8(static_cast<uint8_t>(0xB8 | (r & 7)))) return false;
+        return emitU64(imm);
+    };
+    auto emitInvJcc = [&](uint8_t cc) {
+        if (p + 6 > maxBytes) return false;
+        buf[p++] = 0x0F;
+        buf[p++] = static_cast<uint8_t>(0x80 | cc);
+        missRelPatches.push_back(p);
+        return emitU32(0);
+    };
+
+    if (!emitU8(0x9C)) return false; // pushfq
+    if (needScratchA && !emitPush(scratchA)) return false;
+    if (needScratchB && !emitPush(scratchB)) return false;
+
+    for (const ParsedClause& pc : parsed) {
+        if (!pc.isVar) {
+            if (pc.is32) {
+                bool shortImm = (pc.immVal <= 127);
+                if (pc.hwReg >= 8 && !emitU8(0x41)) return false;
+                if (!emitU8(shortImm ? 0x83 : 0x81)) return false;
+                if (!emitU8(static_cast<uint8_t>(0xF8 | (pc.hwReg & 7)))) return false;
+                if (shortImm) {
+                    if (!emitU8(static_cast<uint8_t>(pc.immVal))) return false;
+                } else {
+                    if (!emitU32(static_cast<uint32_t>(pc.immVal))) return false;
+                }
+            } else if (pc.immVal >= INT32_MIN && pc.immVal <= INT32_MAX) {
+                int32_t imm32 = static_cast<int32_t>(pc.immVal);
+                bool shortImm = (imm32 >= -128 && imm32 <= 127);
+                uint8_t rex = static_cast<uint8_t>(0x48 | ((pc.hwReg >= 8) ? 1 : 0));
+                if (!emitU8(rex)) return false;
+                if (!emitU8(shortImm ? 0x83 : 0x81)) return false;
+                if (!emitU8(static_cast<uint8_t>(0xF8 | (pc.hwReg & 7)))) return false;
+                if (shortImm) {
+                    if (!emitU8(static_cast<uint8_t>(static_cast<int8_t>(imm32)))) return false;
+                } else {
+                    if (!emitU32(static_cast<uint32_t>(imm32))) return false;
+                }
+            } else {
+                // Full 64-bit integer constant: mov scratchA, imm64; cmp reg64, scratchA
+                if (!emitMovRegImm64(scratchA, static_cast<uint64_t>(pc.immVal))) return false;
+                uint8_t rex = static_cast<uint8_t>(
+                    0x48 | ((scratchA >= 8) ? 4 : 0) | ((pc.hwReg >= 8) ? 1 : 0));
+                if (!emitU8(rex)) return false;
+                if (!emitU8(0x39)) return false;
+                if (!emitU8(static_cast<uint8_t>(0xC0 | ((scratchA & 7) << 3) | (pc.hwReg & 7)))) return false;
+            }
+            if (!emitInvJcc(pc.cc)) return false;
+        } else {
+            // Load absolute 64-bit VarLiveSlot address into scratchA (no ±2 GB assumption).
+            if (!emitMovRegImm64(scratchA, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pc.slot)))) return false;
+
+            // Runtime kind guard: cmp byte ptr [scratchA + offsetof(VarLiveSlot, kind)], 0; jne .miss
+            if (scratchA >= 8 && !emitU8(0x41)) return false;
+            if (!emitU8(0x80)) return false;
+            if (!emitU8(static_cast<uint8_t>(0x78 | (scratchA & 7)))) return false;
+            if (!emitU8(static_cast<uint8_t>(offsetof(VarLiveSlot, kind)))) return false;
+            if (!emitU8(0x00)) return false;
+            if (!emitInvJcc(0x5)) return false; // jne .miss
+
+            if (pc.immVal >= INT32_MIN && pc.immVal <= INT32_MAX) {
+                int32_t imm32 = static_cast<int32_t>(pc.immVal);
+                bool shortImm = (imm32 >= -128 && imm32 <= 127);
+                uint8_t rex = static_cast<uint8_t>(0x48 | ((scratchA >= 8) ? 1 : 0));
+                if (!emitU8(rex)) return false;
+                if (!emitU8(shortImm ? 0x83 : 0x81)) return false;
+                if (!emitU8(static_cast<uint8_t>(0x78 | (scratchA & 7)))) return false;
+                if (!emitU8(static_cast<uint8_t>(offsetof(VarLiveSlot, iVal)))) return false;
+                if (shortImm) {
+                    if (!emitU8(static_cast<uint8_t>(static_cast<int8_t>(imm32)))) return false;
+                } else {
+                    if (!emitU32(static_cast<uint32_t>(imm32))) return false;
+                }
+            } else {
+                // Full 64-bit integer constant: mov scratchB, imm64; cmp qword ptr [scratchA + iVal], scratchB
+                if (!emitMovRegImm64(scratchB, static_cast<uint64_t>(pc.immVal))) return false;
+                uint8_t rex = static_cast<uint8_t>(
+                    0x48 | ((scratchB >= 8) ? 4 : 0) | ((scratchA >= 8) ? 1 : 0));
+                if (!emitU8(rex)) return false;
+                if (!emitU8(0x39)) return false;
+                if (!emitU8(static_cast<uint8_t>(0x40 | ((scratchB & 7) << 3) | (scratchA & 7)))) return false;
+                if (!emitU8(static_cast<uint8_t>(offsetof(VarLiveSlot, iVal)))) return false;
+            }
+            if (!emitInvJcc(pc.cc)) return false;
         }
     }
 
-    // Pass path: popfq; push rax; mov rax, &rt->thunkAbi; jmp TML_HookEnterThunk
-    if (p + 26 > maxBytes) return false;
-    buf[p++] = 0x9D; // popfq
+    // Pass path: restore scratchB/scratchA/flags, then push rax; mov rax, &rt->thunkAbi; jmp TML_HookEnterThunk
+    if (needScratchB && !emitPop(scratchB)) return false;
+    if (needScratchA && !emitPop(scratchA)) return false;
+    if (!emitU8(0x9D)) return false; // popfq
+    if (p + 25 > maxBytes) return false;
     buf[p++] = 0x50; // push rax
     buf[p++] = 0x48;
     buf[p++] = 0xB8;
@@ -2968,14 +3316,16 @@ bool TryEmitNativeFilterStub(
     mem::EmitJmpAbs(buf + p, reinterpret_cast<uintptr_t>(&TML_HookEnterThunk));
     p += 14;
 
-    // Miss path
+    // Miss path: restore scratchB/scratchA/flags, then jump to trampoline
     size_t missPos = p;
     for (size_t off : missRelPatches) {
         int32_t rel = static_cast<int32_t>(static_cast<intptr_t>(missPos) - static_cast<intptr_t>(off + 4));
         std::memcpy(buf + off, &rel, 4);
     }
-    if (p + 15 > maxBytes) return false;
-    buf[p++] = 0x9D; // popfq
+    if (needScratchB && !emitPop(scratchB)) return false;
+    if (needScratchA && !emitPop(scratchA)) return false;
+    if (!emitU8(0x9D)) return false; // popfq
+    if (p + 14 > maxBytes) return false;
     uintptr_t missFrom = caveVa + p;
     if (mem::EmitJmpRel32(buf + p, missFrom, trampolineVa)) {
         p += 5;
@@ -3018,7 +3368,7 @@ bool InstallHookRuntime(const std::shared_ptr<HookRuntime>& rt, std::string& out
         rt->callTargetVa = static_cast<uintptr_t>(static_cast<intptr_t>(rt->resumeVa) + rel);
         rt->trampolineVa = rt->callTargetVa;
 
-        const size_t caveSize = rt->filterExpr.empty() ? 64 : 192;
+        const size_t caveSize = rt->filterExpr.empty() ? 64 : 384;
         uint8_t* cave = mem::AllocCaveNear(rt->hookAddr, caveSize);
         if (!cave) {
             outError = "AllocCaveNear failed for call_site stub";
@@ -3071,7 +3421,7 @@ bool InstallHookRuntime(const std::shared_ptr<HookRuntime>& rt, std::string& out
         rt->resumeVa = rt->hookAddr + stolen;
 
         const bool hasFilter = !rt->filterExpr.empty();
-        const size_t trampOffset = hasFilter ? 128 : 32;
+        const size_t trampOffset = hasFilter ? 384 : 32;
         const size_t trampCap = hasFilter ? 128 : 96;
         uint8_t* cave = mem::AllocCaveNear(rt->hookAddr, trampOffset + trampCap);
         if (!cave) {
@@ -3250,6 +3600,7 @@ void __cdecl DispatchHookEnter(tml::vm::HookRuntime* rt, tml::vm::CpuContext* ct
             bigLocals.resize(rt->sharedLocalCount);
             env.fastLocals = bigLocals.data();
         }
+        env.fastLocalNames = &rt->onEnter.localNames;
         env.fastLocalCount = rt->sharedLocalCount;
     }
 
@@ -3433,6 +3784,7 @@ void __cdecl DispatchHookLeave(tml::vm::LeaveContext* lctx)
         env.stackBytes = frame.stackBytes;
         if (!frame.fastLocals.empty()) {
             env.fastLocals = frame.fastLocals.data();
+            env.fastLocalNames = &frame.rt->onLeave.localNames;
             env.fastLocalCount = static_cast<uint32_t>(frame.fastLocals.size());
         }
         env.savedArgs = &frame.savedArgs;

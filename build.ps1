@@ -115,6 +115,8 @@ $sharedCppFiles = @(
     'src\logger.cpp',
     'src\memory.cpp',
     'src\assembler.cpp',
+    'src\fs_utils.cpp',
+    'src\audio_engine.cpp',
     'src\expr.cpp',
     'src\file_redirect.cpp',
     'src\window_helper.cpp',
@@ -145,6 +147,7 @@ function Invoke-ArchBuild([string]$arch, [string]$vcvars, [string]$masmExe, [str
     $commonCmd = @(
         "`"$vcvars`" >nul",
         "$masmExe /nologo /c $masmFlags /Fo`"$commonObjDir\hook_bridge.obj`" `"$bridgeAsm`"",
+        "cl /nologo /O2 /W0 /MT /D_CRT_SECURE_NO_WARNINGS $incFlags /c `"$root\src\audio_codecs.c`" /Fo`"$commonObjDir\audio_codecs.obj`"",
         "cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /MT /D_CRT_SECURE_NO_WARNINGS $incFlags /c $sharedCppList /Fo`"$commonObjDir\\`""
     ) -join ' && '
 
@@ -170,7 +173,7 @@ function Invoke-ArchBuild([string]$arch, [string]$vcvars, [string]$masmExe, [str
             "$masmExe /nologo /c $masmFlags /D$macro=1 /Fo`"$proxyObjDir\proxy_exports.obj`" `"$proxyAsm`"",
             "cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /MT /D_CRT_SECURE_NO_WARNINGS /D$macro=1 $incFlags /c `"$proxyCpp`" /Fo`"$proxyObjDir\proxy.obj`"",
             "rc /nologo /D$macro=1 $incFlags /fo`"$proxyObjDir\version_info.res`" `"$rcFile`"",
-            "link /nologo /DLL /OUT:`"$outDll`" /DEF:`"$defFile`" $linkExtra `"$commonObjDir\*.obj`" `"$proxyObjDir\proxy.obj`" `"$proxyObjDir\proxy_exports.obj`" `"$proxyObjDir\version_info.res`" user32.lib gdi32.lib shell32.lib dwmapi.lib"
+            "link /nologo /DLL /OUT:`"$outDll`" /DEF:`"$defFile`" $linkExtra `"$commonObjDir\*.obj`" `"$proxyObjDir\proxy.obj`" `"$proxyObjDir\proxy_exports.obj`" `"$proxyObjDir\version_info.res`" user32.lib gdi32.lib shell32.lib dwmapi.lib ole32.lib"
         ) -join ' && '
 
         cmd /c $proxyCmd
@@ -209,9 +212,9 @@ function Invoke-ArchBuild([string]$arch, [string]$vcvars, [string]$masmExe, [str
 
         $verifyImpCmd = "`"$vcvars`" >nul && dumpbin /imports `"$outDll`""
         $importsOut = cmd /c $verifyImpCmd | Out-String
-        foreach ($forbidden in @('d3d11\.dll', 'dxgi\.dll', 'd3d9\.dll', 'opengl32\.dll', 'd3dcompiler[^\s]*\.dll')) {
+        foreach ($forbidden in @('d3d11\.dll', 'dxgi\.dll', 'd3d9\.dll', 'opengl32\.dll', 'd3dcompiler[^\s]*\.dll', 'winmm\.dll', 'dsound\.dll')) {
             if ($importsOut -match "(?mi)^\s+$forbidden\s*$") {
-                throw "Forbidden static graphics import matching '$forbidden' found in $outDll"
+                throw "Forbidden static import matching '$forbidden' found in $outDll"
             }
         }
 
@@ -237,6 +240,88 @@ if (-not $SkipTests) {
             Remove-Item -Recurse -Force -LiteralPath $testDir
         }
         New-Item -ItemType Directory -Path (Join-Path $testDir 'mods\files\data') -Force | Out-Null
+        $audioTestDir = Join-Path $testDir 'mods\audio'
+        New-Item -ItemType Directory -Path $audioTestDir -Force | Out-Null
+        $audioGenPy = Join-Path $testDir 'gen_audio.py'
+        @'
+import math, os, struct, sys
+
+out_dir = sys.argv[1]
+
+def write_wav(path, sr, ch, dur_ms, freq):
+    n = int(sr * dur_ms / 1000)
+    frames = bytearray()
+    for i in range(n):
+        s = int(max(-1.0, min(1.0, 0.25 * math.sin(2.0 * math.pi * freq * i / sr))) * 32767)
+        for _ in range(ch):
+            frames += struct.pack('<h', s)
+    byte_rate = sr * ch * 2
+    block_align = ch * 2
+    with open(path, 'wb') as f:
+        f.write(b'RIFF' + struct.pack('<I', 36 + len(frames)) + b'WAVE')
+        f.write(b'fmt ' + struct.pack('<IHHIIHH', 16, 1, ch, sr, byte_rate, block_align, 16))
+        f.write(b'data' + struct.pack('<I', len(frames)) + frames)
+
+def crc8(data):
+    c = 0
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = ((c << 1) ^ 0x07) & 0xFF if (c & 0x80) else ((c << 1) & 0xFF)
+    return c
+
+def crc16(data):
+    c = 0
+    for b in data:
+        c ^= (b << 8)
+        for _ in range(8):
+            c = ((c << 1) ^ 0x8005) & 0xFFFF if (c & 0x8000) else ((c << 1) & 0xFFFF)
+    return c
+
+def encode_utf8_num(val):
+    if val < 0x80:
+        return bytes([val])
+    if val < 0x800:
+        return bytes([0xC0 | (val >> 6), 0x80 | (val & 0x3F)])
+    if val < 0x10000:
+        return bytes([0xE0 | (val >> 12), 0x80 | ((val >> 6) & 0x3F), 0x80 | (val & 0x3F)])
+    return bytes([0xF0 | (val >> 18), 0x80 | ((val >> 12) & 0x3F), 0x80 | ((val >> 6) & 0x3F), 0x80 | (val & 0x3F)])
+
+def write_flac(path, sr=44100, block_size=1024, num_blocks=4, loop_start=500, loop_len=1500):
+    total_samples = block_size * num_blocks
+    packed = (sr << 44) | (0 << 41) | (15 << 36) | total_samples
+    streaminfo = struct.pack('>HH', block_size, block_size) + b'\x00' * 6 + packed.to_bytes(8, 'big') + b'\x00' * 16
+    vendor = b'tmltest'
+    comments = [f'LOOPSTART={loop_start}'.encode('ascii'), f'LOOPLENGTH={loop_len}'.encode('ascii')]
+    vc = struct.pack('<I', len(vendor)) + vendor + struct.pack('<I', len(comments))
+    for c in comments:
+        vc += struct.pack('<I', len(c)) + c
+    out = bytearray(b'fLaC')
+    out += bytes([0x00]) + len(streaminfo).to_bytes(3, 'big') + streaminfo
+    out += bytes([0x84]) + len(vc).to_bytes(3, 'big') + vc
+    for idx in range(num_blocks):
+        hdr = bytearray([0xFF, 0xF8, 0x79, 0x08])
+        hdr += encode_utf8_num(idx)
+        hdr += struct.pack('>H', block_size - 1)
+        hdr.append(crc8(hdr))
+        frame = bytearray(hdr)
+        frame.append(0x00)
+        sample_val = 2000 if (idx % 2 == 0) else -2000
+        frame += struct.pack('>h', sample_val)
+        frame += struct.pack('>H', crc16(frame))
+        out += frame
+    with open(path, 'wb') as f:
+        f.write(out)
+
+write_wav(os.path.join(out_dir, '01_alpha.wav'), 44100, 2, 150, 440.0)
+write_flac(os.path.join(out_dir, '02_Beta.flac'), 44100, 1024, 4, 500, 1500)
+write_wav(os.path.join(out_dir, '03_gamma.WAV'), 22050, 1, 120, 660.0)
+with open(os.path.join(out_dir, 'readme.txt'), 'wb') as f:
+    f.write(b'not an audio file')
+'@ | Set-Content -LiteralPath $audioGenPy -Encoding ASCII
+        python $audioGenPy "$audioTestDir"
+        if ($LASTEXITCODE -ne 0) { throw "Failed generating test audio fixtures for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue $audioGenPy
 
         $testSrc = Join-Path $root 'tests\test_game.cpp'
         $testExe = Join-Path $testDir 'test_game.exe'
@@ -266,7 +351,17 @@ ShowGuiOnStartup=1
 
         Copy-Item -LiteralPath (Join-Path $root 'tests\test_mods\01_suite.txt') -Destination (Join-Path $testDir 'mods\01_suite.txt') -Force
         Copy-Item -LiteralPath (Join-Path $root "tests\test_mods\02_codecave_$arch.txt") -Destination (Join-Path $testDir 'mods\02_codecave.txt') -Force
+        Copy-Item -LiteralPath (Join-Path $root 'tests\test_mods\03_wait_module.txt') -Destination (Join-Path $testDir 'mods\03_wait_module.txt') -Force
+        Copy-Item -LiteralPath (Join-Path $root 'tests\test_mods\04_validation_errors.txt') -Destination (Join-Path $testDir 'mods\04_validation_errors.txt') -Force
         "MODDED_ASSET_OK" | Set-Content -LiteralPath (Join-Path $testDir 'mods\files\data\test_override.txt') -Encoding ASCII -NoNewline
+
+        # Build late-loaded test module DLL for Issue 4 deferred hook/patch tests
+        $lateSrc = Join-Path $root 'tests\late_mod_test.cpp'
+        $lateDll = Join-Path $testDir 'late_mod_test.dll'
+        $lateCmd = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /MT /LD `"$lateSrc`" /Fe:`"$lateDll`" /Fo`"$testDir\\`""
+        cmd /c $lateCmd
+        if ($LASTEXITCODE -ne 0) { throw "Failed building late_mod_test.dll for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $testDir 'late_mod_test.obj'), (Join-Path $testDir 'late_mod_test.lib'), (Join-Path $testDir 'late_mod_test.exp')
 
         & $testExe
         if ($LASTEXITCODE -ne 0) {
@@ -304,6 +399,34 @@ EnableGui=0
             throw "test_game.exe --no-redirect-check failed for $arch (exit code $LASTEXITCODE)"
         }
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $noRedirDir
+
+        # Secondary check (Bug 2): non-matching TargetExe must NOT open/rotate modloader.log or install crash handler
+        $targetSkipDir = Join-Path $root "tests\run_targetexe_$arch"
+        if (Test-Path -LiteralPath $targetSkipDir) {
+            Remove-Item -Recurse -Force -LiteralPath $targetSkipDir
+        }
+        New-Item -ItemType Directory -Path $targetSkipDir -Force | Out-Null
+        $cmd3 = "`"$vcvars`" >nul && cl /nologo /std:c++17 /O2 /W4 /EHsc /MT `"$testSrc`" /Fe:`"$(Join-Path $targetSkipDir 'test_game.exe')`" /Fo`"$targetSkipDir\\`""
+        cmd /c $cmd3
+        if ($LASTEXITCODE -ne 0) { throw "Failed building targetexe-skip test_game.exe for $arch" }
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $targetSkipDir 'test_game.obj'), (Join-Path $targetSkipDir 'test_game.lib'), (Join-Path $targetSkipDir 'test_game.exp')
+        Copy-Item -LiteralPath (Join-Path $root "dist\$arch\version.dll") -Destination (Join-Path $targetSkipDir 'version.dll') -Force
+        @"
+[Loader]
+Enabled=1
+TargetExe=NonMatchingGame.exe
+InstallCrashLogger=1
+LogLevel=2
+EnableGui=0
+"@ | Set-Content -LiteralPath (Join-Path $targetSkipDir 'modloader.ini') -Encoding ASCII
+        "SENTINEL_LOG_DO_NOT_ROTATE" | Set-Content -LiteralPath (Join-Path $targetSkipDir 'modloader.log') -Encoding ASCII -NoNewline
+        & (Join-Path $targetSkipDir 'test_game.exe') --target-exe-skip-check
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "--- modloader.log (targetexe-skip $arch) ---"
+            Get-Content -LiteralPath (Join-Path $targetSkipDir 'modloader.log') -ErrorAction SilentlyContinue | Write-Host
+            throw "test_game.exe --target-exe-skip-check failed for $arch (exit code $LASTEXITCODE)"
+        }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $targetSkipDir
     }
 
     function Run-ProxySmokeTest([string]$arch, [string]$vcvars, [string]$proxyName, [string]$flag) {

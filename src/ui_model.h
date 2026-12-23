@@ -40,6 +40,7 @@ enum class UiWidgetKind : uint8_t {
     InputFloat,
     InputText,
     Combo,
+    FileCombo,
     Button,
     ProgressBar,
 };
@@ -63,6 +64,12 @@ struct UiWidget {
     UiBinding binding;
     std::vector<std::string> comboOptions;
     std::vector<int64_t> comboValues;
+    std::string fileDir;
+    std::string fileExt;
+    std::string fileNoneLabel = "Default";
+    std::vector<std::string> cachedFiles;
+    uint64_t cachedScanGen = 0;
+    bool hasScannedFiles = false;
     vm::Program onClick;
     std::string modFileLabel;
 };
@@ -116,5 +123,6 @@ bool ParseUiWidgetsBlock(
 
 void RenderModGui(const char* backendName, bool isPopupWindow, bool* outPopupTopmostChanged = nullptr);
 void TickUiFreezes();
+void NotifyMenuOpened();
 
 } // namespace tml::ui

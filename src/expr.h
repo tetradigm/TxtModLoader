@@ -189,6 +189,7 @@ std::shared_ptr<CompiledTemplate> CompileTemplate(
 void BindExpression(CompiledExpr& expr, VarStore* vars, const mem::SymbolTable* syms);
 void BindProgram(Program& prog, VarStore* vars, const mem::SymbolTable* syms);
 void BindHookPrograms(Program& onEnter, Program& onLeave, VarStore* vars, const mem::SymbolTable* syms);
+bool ProgramUsesSkipOriginal(const Program& prog);
 
 // Standalone evaluation (used for `[Patch] if = ...`, `[Patch] u32 = ...`, `[Tick]`, `[Hotkey]`)
 struct ExecEnv {
@@ -203,11 +204,13 @@ struct ExecEnv {
     uintptr_t callSiteTarget = 0;
     bool isCallSite = false;
     Value* fastLocals = nullptr;
+    const std::vector<std::string>* fastLocalNames = nullptr;
     uint32_t fastLocalCount = 0;
     std::unordered_map<std::string, Value>* dynamicLocals = nullptr;
     std::array<Value, 8>* savedArgs = nullptr;
     int savedArgCount = 0;
 
+    bool scriptReturned = false;
     bool returnedEarly = false;
     bool skippedOriginal = false;
     uintptr_t customJumpTarget = 0;

@@ -286,6 +286,50 @@ __declspec(dllexport) __declspec(noinline) void __cdecl Test_SetLiveToggle(int32
     g_p3Sink = static_cast<uint32_t>(val * 3 + 7);
 }
 
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_Bug1LogLocals(int32_t x) {
+    return x + (g_p3Sink == 0xDEAD0001u ? 1 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) void __cdecl Test_SetBug3Vars(int32_t feat, uint32_t bigLo, uint32_t bigHi) {
+    g_p3Sink = static_cast<uint32_t>(feat) ^ bigLo ^ bigHi;
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_VarFilterTarget(int32_t x) {
+    return x + (g_p3Sink == 0xDEAD0002u ? 2 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_BigConstFilterTarget(int32_t x) {
+    return x + (g_p3Sink == 0xDEAD0003u ? 3 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_FloatFilterTarget(int32_t x) {
+    return x + (g_p3Sink == 0xDEAD0004u ? 4 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_Issue5Target(int32_t x) {
+    return x + (g_p3Sink == 0xDEAD0005u ? 5 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_BareReturn(int32_t mode) {
+    return mode * 10 + (g_p3Sink == 0xDEAD0006u ? 6 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_ReadTickReturnCheck() {
+    return (g_p3Sink == 0xDEAD0007u ? 7 : 0);
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_FsStringProbe(uint32_t* outFlags, char* outStr, uint32_t outCap) {
+    if (outFlags) outFlags[0] = (g_p3Sink == 0xDEAD0008u ? 99u : 0u);
+    if (outStr && outCap > 0) outStr[0] = '\0';
+    return 0;
+}
+
+__declspec(dllexport) __declspec(noinline) int32_t __cdecl Test_AudioOp(
+    int32_t op, int32_t ch, const char* path, int32_t p1, int32_t p2, int32_t p3, int32_t p4, int32_t p5) {
+    (void)op; (void)ch; (void)path; (void)p1; (void)p2; (void)p3; (void)p4; (void)p5;
+    return -1 + (g_p3Sink == 0xDEAD0009u ? 1 : 0);
+}
+
 } // extern "C"
 
 static void PatchMoveCallSite() {
@@ -628,6 +672,7 @@ int main(int argc, char** argv) {
     PatchMoveCallSite();
 
     bool noRedirectCheck = false;
+    bool targetExeSkipCheck = false;
     bool proxySmokeWinmm = false;
     bool proxySmokeXinput = false;
     bool proxySmokeChain = false;
@@ -636,6 +681,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-redirect-check") == 0) {
             noRedirectCheck = true;
+        } else if (std::strcmp(argv[i], "--target-exe-skip-check") == 0) {
+            targetExeSkipCheck = true;
         } else if (std::strcmp(argv[i], "--proxy-smoke-winmm") == 0) {
             proxySmokeWinmm = true;
         } else if (std::strcmp(argv[i], "--proxy-smoke-xinput") == 0) {
@@ -843,6 +890,29 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (targetExeSkipCheck) {
+        DWORD dummy = 0;
+        DWORD vsz = GetFileVersionInfoSizeW(L"kernel32.dll", &dummy);
+        ASSERT_TRUE(vsz > 0, "[Bug2] Proxy forwarding GetFileVersionInfoSizeW failed when TargetExe did not match");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::string logTxt = ReadWholeFile(logPath);
+        ASSERT_TRUE(logTxt == "SENTINEL_LOG_DO_NOT_ROTATE",
+                    "[Bug2] Non-matching TargetExe modified or rotated modloader.log");
+        ASSERT_TRUE(GetFileAttributesW((exeDir + L"modloader.prev.log").c_str()) == INVALID_FILE_ATTRIBUTES,
+                    "[Bug2] Non-matching TargetExe created modloader.prev.log");
+        LPTOP_LEVEL_EXCEPTION_FILTER prevUef = SetUnhandledExceptionFilter(nullptr);
+        SetUnhandledExceptionFilter(prevUef);
+        if (prevUef) {
+            HMODULE uefMod = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(prevUef), &uefMod);
+            HMODULE selfProxy = GetModuleHandleW(L"version.dll");
+            ASSERT_TRUE(uefMod != selfProxy, "[Bug2] Non-matching TargetExe installed crash handler UEF");
+        }
+        std::printf("[PASS] TargetExe early-exit check succeeded!\n");
+        return 0;
+    }
+
     if (noRedirectCheck) {
         ASSERT_TRUE(WaitForLogContains(logPath, "Load complete:", 1, 5000),
                     "Timed out waiting for Load complete in no-redirect mode");
@@ -991,6 +1061,127 @@ int main(int argc, char** argv) {
                     "[BUG-7] [FileRedirect] clobbered GetLastError()");
     }
 
+    // 11a2. Bug report regression tests (Bug 1, Bug 3, Issue 4, Issue 5, Issue 6 + safety check)
+    {
+        // Bug 1: log() local variable interpolation + :x / :#x / :X / :#X formatting
+        ASSERT_TRUE(Test_Bug1LogLocals(7) == 7, "[Bug1] Test_Bug1LogLocals return mismatch");
+        ASSERT_TRUE(WaitForLogContains(logPath, "Bug1Log: a=1 b=5 raw=0x1a pre=0x1a upper=1A preU=0x1A p=107", 1, 2000),
+                    "[Bug1] log() local-variable interpolation or :x/:#x formatting mismatch");
+
+        // Bug 3: $Var native fast-reject stub (32/64-bit int, float fallback)
+        ASSERT_TRUE(Test_VarFilterTarget(5) == 5, "[Bug3] $FeatureActive==1 should reject when 0");
+        ASSERT_TRUE(Test_BigConstFilterTarget(5) == 5, "[Bug3] $BigConstVar==0x100000005 must reject when value is 5");
+        ASSERT_TRUE(Test_FloatFilterTarget(5) == 305, "[Bug3] $FloatFilterVar==1.5 should match via VM fallback");
+
+        Test_SetBug3Vars(1, 5u, 1u); // $FeatureActive = 1, $BigConstVar = 0x100000005
+        ASSERT_TRUE(Test_VarFilterTarget(5) == 105, "[Bug3] $FeatureActive==1 should match when 1");
+        ASSERT_TRUE(Test_BigConstFilterTarget(5) == 205, "[Bug3] $BigConstVar==0x100000005 should match");
+        ASSERT_TRUE(Test_FloatFilterTarget(5) == 305, "[Bug3] $FloatFilterVar==1.5 should still match");
+
+#if defined(_WIN64)
+        std::string bug3Log = ReadWholeFile(logPath);
+        ASSERT_TRUE(bug3Log.find("[Hook] 'Bug3VarFilterHook' installed") != std::string::npos &&
+                    bug3Log.find("native_filter=1") != std::string::npos,
+                    "[Bug3] Bug3VarFilterHook should report native_filter=1 on x64");
+        auto checkNativeFlag = [&](const char* hookName, const char* expectedFlag) {
+            std::string needle = std::string("[Hook] '") + hookName + "' installed";
+            size_t pos = bug3Log.find(needle);
+            if (pos == std::string::npos) return false;
+            size_t nl = bug3Log.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? bug3Log.substr(pos) : bug3Log.substr(pos, nl - pos);
+            return line.find(expectedFlag) != std::string::npos;
+        };
+        ASSERT_TRUE(checkNativeFlag("Bug3VarFilterHook", "native_filter=1"),
+                    "[Bug3] Bug3VarFilterHook did not lower to native_filter=1 on x64");
+        ASSERT_TRUE(checkNativeFlag("Bug3BigConstFilterHook", "native_filter=1"),
+                    "[Bug3] Bug3BigConstFilterHook did not lower to native_filter=1 on x64");
+        ASSERT_TRUE(checkNativeFlag("Bug3FloatFilterHook", "native_filter=0"),
+                    "[Bug3] Bug3FloatFilterHook must fall back to native_filter=0 for float $Var");
+#endif
+
+        // Issue 4: late-loaded module deferral (auto-defer + wait_module) via LdrRegisterDllNotification
+        ASSERT_TRUE(GetModuleHandleW(L"late_mod_test.dll") == nullptr,
+                    "[Issue4] late_mod_test.dll must NOT be loaded before explicit LoadLibraryW");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[Deferred]", 2, 2000),
+                    "[Issue4] Expected [Deferred] log entries for Bug4LateHook and WaitModuleTest");
+
+        HMODULE hLate = LoadLibraryW((exeDir + L"late_mod_test.dll").c_str());
+        ASSERT_TRUE(hLate != nullptr, "[Issue4] Failed loading late_mod_test.dll");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[Deferred] Applied ", 1, 5000),
+                    "[Issue4] Timed out waiting for deferred batch commit");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[Hook] 'Bug4LateHook' installed", 1, 2000),
+                    "[Issue4] Timed out waiting for deferred Bug4LateHook install");
+        ASSERT_TRUE(WaitForLogContains(logPath, "[Patch] 'LateModuleDataPatch'", 1, 2000),
+                    "[Issue4] Timed out waiting for wait_module LateModuleDataPatch install");
+
+        using FnLateAddOne = int32_t(__cdecl*)(int32_t);
+        using FnLatePatchVal = uint32_t(__cdecl*)();
+        auto fnLateAdd = reinterpret_cast<FnLateAddOne>(reinterpret_cast<void*>(GetProcAddress(hLate, "Late_AddOne")));
+        auto fnLateVal = reinterpret_cast<FnLatePatchVal>(reinterpret_cast<void*>(GetProcAddress(hLate, "Late_PatchVal")));
+        ASSERT_TRUE(fnLateAdd != nullptr && fnLateVal != nullptr, "[Issue4] late_mod_test.dll exports missing");
+        int32_t lateAddRes = fnLateAdd(10);
+        uint32_t latePatchRes = fnLateVal();
+        if (lateAddRes != 61 || latePatchRes != 0x55667788u) {
+            std::fprintf(stderr, "[Issue4] lateAdd=%d (expected 61) latePatch=0x%08X (expected 0x55667788)\n",
+                         lateAddRes, latePatchRes);
+        }
+        ASSERT_TRUE(lateAddRes == 61, "[Issue4] Deferred Bug4LateHook did not run on Late_AddOne(10)");
+        ASSERT_TRUE(latePatchRes == 0x55667788u, "[Issue4] wait_module LateModuleDataPatch did not patch g_lateData");
+
+#if defined(_WIN64)
+        {
+            std::string llog = ReadWholeFile(logPath);
+            std::string needle = "[Hook] 'Bug4LateHook' installed";
+            size_t pos = llog.find(needle);
+            ASSERT_TRUE(pos != std::string::npos, "[Issue4] Bug4LateHook install log missing");
+            size_t nl = llog.find('\n', pos);
+            std::string line = (nl == std::string::npos) ? llog.substr(pos) : llog.substr(pos, nl - pos);
+            ASSERT_TRUE(line.find("native_filter=1") != std::string::npos,
+                        "[Bug3/Issue4] Deferred late-DLL $Var hook must lower to native_filter=1 on x64");
+        }
+#endif
+
+        // Load unrelated DLL and re-LoadLibrary late_mod_test.dll to verify idempotency
+        LoadLibraryW(L"shlwapi.dll");
+        HMODULE hLate2 = LoadLibraryW((exeDir + L"late_mod_test.dll").c_str());
+        if (hLate2) FreeLibrary(hLate2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ASSERT_TRUE(CountLogOccurrences(logPath, "[Hook] 'Bug4LateHook' installed") == 1,
+                    "[Issue4] Deferred Bug4LateHook installed more than once");
+        ASSERT_TRUE(CountLogOccurrences(logPath, "[Patch] 'LateModuleDataPatch'") == 1,
+                    "[Issue4] Deferred LateModuleDataPatch installed more than once");
+
+        // Issue 5: { ... } lexer handles escaped quotes, \\, //, #, and ; inside strings/comments
+        ASSERT_TRUE(Test_Issue5Target(5) == 16, "[Issue5] Test_Issue5Target return mismatch");
+        ASSERT_TRUE(WaitForLogContains(logPath, "Issue5Multi: step 1; \"quoted\"; \\; end a=15", 1, 2000),
+                    "[Issue5] Multi-line brace lexer log mismatch");
+        ASSERT_TRUE(WaitForLogContains(logPath, "Issue5Single: ok; \"q\"; \\; done", 1, 2000),
+                    "[Issue5] Single-line brace lexer log mismatch");
+
+        // Issue 6: bare return semantics in on_enter, on_leave, and [Tick]
+        ASSERT_TRUE(Test_BareReturn(1) == 13, "[Issue6] Bare return in on_enter must continue into target and on_leave");
+        ASSERT_TRUE(Test_BareReturn(2) == 1020, "[Issue6] Bare return in on_leave must preserve rax/eax");
+        ASSERT_TRUE(Test_BareReturn(3) == 1037, "[Issue6] Normal on_enter+on_leave path mismatch");
+        bool tickRetOk = false;
+        for (int i = 0; i < 40; ++i) {
+            if (Test_ReadTickReturnCheck() == 1) {
+                tickRetOk = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        ASSERT_TRUE(tickRetOk, "[Issue6] Bare return in [Tick] failed or executed trailing statement");
+
+        // Issue 6 parse rejections + optional skip_original() + call_site=true rejection
+        std::string valLog = ReadWholeFile(logPath);
+        ASSERT_TRUE(valLog.find("RejectReturnParen") != std::string::npos &&
+                    valLog.find("RejectReturnExpr") != std::string::npos &&
+                    valLog.find("use return_val(x)") != std::string::npos,
+                    "[Issue6] return(x) / return x must be rejected with clear error pointing to return_val(x)");
+        ASSERT_TRUE(valLog.find("skip_original() cannot be used inside a [Hook] with call_site=true") != std::string::npos,
+                    "[Issue6] skip_original() inside call_site=true [Hook] was not rejected at load time");
+    }
+
     // 11b. Test DX11 In-Game Overlay Hook + [UI] Rendering
     {
         HMODULE hD3d11 = LoadLibraryW(L"d3d11.dll");
@@ -1119,6 +1310,98 @@ int main(int argc, char** argv) {
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
     }
 
+    // 11c. Filesystem, string helpers, and multi-channel streaming audio tests
+    {
+        uint32_t fsFlags[16] = {};
+        char fsStr[128] = {};
+        ASSERT_TRUE(Test_FsStringProbe(fsFlags, fsStr, sizeof(fsStr)) == 1,
+                    "[FS/Str] Test_FsStringProbe hook did not return 1");
+        ASSERT_TRUE(fsFlags[0] == 1, "[FS] file_exists({mod_dir} wav) failed");
+        ASSERT_TRUE(fsFlags[1] == 1, "[FS] file_exists(relative flac) failed");
+        ASSERT_TRUE(fsFlags[2] == 0, "[FS] file_exists(missing) returned non-zero");
+        ASSERT_TRUE(fsFlags[3] == 3, "[FS] dir_count(all audio exts) expected 3");
+        ASSERT_TRUE(fsFlags[4] == 2, "[FS] dir_count(wav case-insensitive) expected 2");
+        ASSERT_TRUE(fsFlags[5] == 0, "[FS] dir_count(missing dir) expected 0");
+        ASSERT_TRUE(fsFlags[6] == 1, "[FS] dir_entry(0) != 01_alpha.wav");
+        ASSERT_TRUE(fsFlags[7] == 1, "[FS] dir_entry(1) != 02_Beta.flac");
+        ASSERT_TRUE(fsFlags[8] == 1, "[FS] dir_entry(2) != 03_gamma.WAV");
+        ASSERT_TRUE(fsFlags[9] == 1, "[FS] dir_entry(3 out-of-bounds) != empty");
+        ASSERT_TRUE(fsFlags[10] == 1, "[FS] dir_entry(-1) != empty");
+        ASSERT_TRUE(fsFlags[11] == 1, "[FS] dir_entry(missing dir) != empty");
+        ASSERT_TRUE(fsFlags[12] == 1, "[Str] str_concat / str_fmt / {mod_dir} / += check failed");
+        ASSERT_TRUE(std::strcmp(fsStr, "audio/01_alpha.wav") == 0,
+                    "[Str] str_fmt output string mismatch");
+
+        // Audio failure cases: missing file, unsupported .txt, invalid channel -1 / 8
+        ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\missing.wav", 0, 0, 1000, -1, -1) == 0,
+                    "[Audio] missing file should return 0");
+        ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\readme.txt", 0, 0, 1000, -1, -1) == 0,
+                    "[Audio] unsupported .txt should return 0");
+        ASSERT_TRUE(Test_AudioOp(1, -1, "{mod_dir}\\mods\\audio\\01_alpha.wav", 0, 0, 1000, -1, -1) == 0,
+                    "[Audio] channel -1 should return 0");
+        ASSERT_TRUE(Test_AudioOp(1, 8, "{mod_dir}\\mods\\audio\\01_alpha.wav", 0, 0, 1000, -1, -1) == 0,
+                    "[Audio] channel 8 should return 0");
+
+        // Non-looping WAV: starts playing, ends naturally (audio_is_playing drops to 0)
+        ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\01_alpha.wav", 0, 0, 500, -1, -1) == 1,
+                    "[Audio] play 01_alpha.wav failed");
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 1,
+                    "[Audio] ch 0 should report playing immediately after play");
+        bool endedNaturally = false;
+        for (int ms = 0; ms < 3000; ms += 25) {
+            if (Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 0) {
+                endedNaturally = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        ASSERT_TRUE(endedNaturally, "[Audio] non-looping WAV did not finish playing naturally");
+
+        // Looping FLAC with LOOPSTART/LOOPLENGTH metadata tags on ch 0
+        ASSERT_TRUE(Test_AudioOp(1, 0, "mods\\audio\\02_Beta.flac", 1, 10, 500, -1, -1) == 1,
+                    "[Audio] play 02_Beta.flac (loop + tags) failed");
+        // Looping WAV with explicit loop_start_ms=20, loop_end_ms=80 on ch 1
+        ASSERT_TRUE(Test_AudioOp(1, 1, "{mod_dir}\\mods\\audio\\03_gamma.WAV", 1, 0, 500, 20, 80) == 1,
+                    "[Audio] play 03_gamma.WAV (explicit loop_start_ms/loop_end_ms) failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 1,
+                    "[Audio] looping FLAC ch 0 stopped prematurely");
+        ASSERT_TRUE(Test_AudioOp(6, 1, "", 0, 0, 0, 0, 0) == 1,
+                    "[Audio] looping WAV ch 1 stopped prematurely");
+
+        // Multi-channel independence: pause ch 0 while ch 1 stays playing, then resume ch 0
+        ASSERT_TRUE(Test_AudioOp(3, 0, "", 0, 0, 0, 0, 0) == 1, "[Audio] pause ch 0 failed");
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 0, "[Audio] paused ch 0 should report 0");
+        ASSERT_TRUE(Test_AudioOp(6, 1, "", 0, 0, 0, 0, 0) == 1, "[Audio] ch 1 must keep playing while ch 0 paused");
+        ASSERT_TRUE(Test_AudioOp(4, 0, "", 20, 0, 0, 0, 0) == 1, "[Audio] resume ch 0 failed");
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 1, "[Audio] resumed ch 0 should report 1");
+
+        // Volume sanity clamp calls (99.0 -> clamped to 3.0, -5.0 -> clamped to 0.0)
+        ASSERT_TRUE(Test_AudioOp(5, 1, "", 99000, 20, 0, 0, 0) == 1, "[Audio] set_volume(99.0) failed");
+        ASSERT_TRUE(Test_AudioOp(5, 1, "", -5000, 0, 0, 0, 0) == 1, "[Audio] set_volume(-5.0) failed");
+
+        // Fade-out stop on ch 0, immediate stop on ch 1
+        ASSERT_TRUE(Test_AudioOp(2, 0, "", 60, 0, 0, 0, 0) == 1, "[Audio] stop(ch0, 60ms) failed");
+        ASSERT_TRUE(Test_AudioOp(2, 1, "", 0, 0, 0, 0, 0) == 1, "[Audio] stop(ch1, 0ms) failed");
+        ASSERT_TRUE(Test_AudioOp(6, 1, "", 0, 0, 0, 0, 0) == 0, "[Audio] ch 1 should be stopped immediately");
+        bool ch0Stopped = false;
+        for (int ms = 0; ms < 2000; ms += 20) {
+            if (Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 0) {
+                ch0Stopped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        ASSERT_TRUE(ch0Stopped, "[Audio] ch 0 did not finish fade-out stop");
+
+        // Start looping 01_alpha.wav right before Step 12 hot-reload to verify automatic stop + handle release
+        ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\01_alpha.wav", 1, 0, 200, -1, -1) == 1,
+                    "[Audio] failed starting ch 0 prior to hot-reload test");
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 1,
+                    "[Audio] ch 0 not playing prior to hot-reload test");
+        std::printf("[PASS] FS, String, and Audio streaming tests succeeded!\n");
+    }
+
     // 12. Test Live Hot-Reload (AutoReloadOnSave=1):
     // Rewrite 01_suite.txt: remove ItemCap patch (should revert to 20!) and change $ExpMultiplier to 5.0
     {
@@ -1139,6 +1422,21 @@ int main(int argc, char** argv) {
 
         ASSERT_TRUE(WaitForLogContains(logPath, "Hot-reload complete:", 1, 5000),
                     "Timed out waiting for AutoReloadOnSave hot-reload");
+
+        // Verify hot-reload stopped active audio and released the WAV file handle
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 0,
+                    "[Audio] Hot-reload did not stop active channel 0");
+        HANDLE hExclusive = CreateFileW(
+            (exeDir + L"mods\\audio\\01_alpha.wav").c_str(),
+            GENERIC_WRITE,
+            0, // exclusive access fails if decoder kept handle open
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        ASSERT_TRUE(hExclusive != INVALID_HANDLE_VALUE,
+                    "[Audio] Hot-reload did not release file handle for 01_alpha.wav");
+        CloseHandle(hExclusive);
 
         // ItemCap patch was disabled -> reverted back to 20!
         ASSERT_TRUE(fnGetCap() == 20, "Hot-reload did not revert disabled [Patch] back to 20");
@@ -1310,6 +1608,9 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(allOff, "[LIM-2] Live toggle OFF revert failed for [Patch]/[Codecave]/[Hook]");
     }
 
+    // Start an active looping audio channel right before exit to verify loader-lock-safe teardown
+    ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\02_Beta.flac", 1, 0, 100, -1, -1) == 1,
+                "[Audio] Failed starting channel 0 before shutdown check");
     std::printf("[PASS] All TxtModLoader tests succeeded!\n");
     return 0;
 }

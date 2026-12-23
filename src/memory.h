@@ -65,8 +65,13 @@ bool MatchAobAt(uintptr_t addr, const std::vector<AobByte>& pattern);
 std::string FormatBytesHex(const uint8_t* data, size_t len);
 void LogByteMismatch(const char* label, uintptr_t addr, const std::vector<AobByte>& expected);
 
+bool IsModuleLoaded(const std::string& modName);
 bool GetModuleRange(const std::string& modName, uintptr_t& outBase, size_t& outSize);
 bool GetModuleSectionRange(const std::string& modName, const std::string& secName, uintptr_t& outBase, size_t& outSize);
+void ExtractReferencedModules(
+    const std::string& expr,
+    std::vector<std::string>& outModules,
+    std::vector<std::string>& outSymRefs);
 
 uintptr_t ScanAobInRange(uintptr_t start, size_t size, const std::vector<AobByte>& pattern, size_t occurrence = 1);
 uintptr_t ScanAob(

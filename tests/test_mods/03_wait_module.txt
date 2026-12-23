@@ -1,0 +1,8 @@
+[Mod]
+name = "WaitModuleTest"
+wait_module = "late_mod_test.dll"
+
+[Patch]
+name = "LateModuleDataPatch"
+target = export("late_mod_test.dll", "g_lateData")
+u32 = 0x55667788

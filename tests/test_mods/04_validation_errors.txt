@@ -1,0 +1,27 @@
+[Mod]
+name = "ValidationErrorsTest"
+
+[Symbol]
+@MoveCallSite = aob("E8 ?? ?? ?? ??", section=".tcode")
+
+[Hook]
+name = "RejectReturnParen"
+target = export("exe", "Test_Bug1LogLocals")
+on_enter = {
+    return(0)
+}
+
+[Hook]
+name = "RejectReturnExpr"
+target = export("exe", "Test_Bug1LogLocals")
+on_enter = {
+    return 1
+}
+
+[Hook]
+name = "RejectSkipOriginalCallSite"
+target = @MoveCallSite
+call_site = true
+on_enter = {
+    skip_original()
+}
