@@ -16,7 +16,7 @@ std::wstring ResolveModPath(const std::string& rawPath);
 bool FileExists(const std::string& rawPath);
 
 // Lists direct child files in rawDir matching comma/semicolon-separated extensions
-// (case-insensitive; accepts ".mp3,.ogg" or "mp3,ogg"; empty/"*"/".*" matches all).
+// (case-insensitive; accepts ".mp3,.ogg,.wav,.flac" or "mp3,ogg,wav,flac"; empty/"*"/".*" matches all).
 // Returns bare filenames sorted case-insensitively (case-sensitive tie-breaker).
 std::vector<std::string> ListMatchingFiles(const std::string& rawDir, const std::string& extCsv);
 

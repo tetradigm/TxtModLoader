@@ -334,16 +334,17 @@ on_enter = {
     u32[arg1 + 24] = str_eq(dir_entry("{mod_dir}\\mods\\audio", ".mp3,.ogg,.wav,.flac", 0), "01_alpha.wav")
     u32[arg1 + 28] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 1), "02_Beta.flac")
     u32[arg1 + 32] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 2), "03_gamma.WAV")
-    u32[arg1 + 36] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 3), "")
-    u32[arg1 + 40] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", -1), "")
-    u32[arg1 + 44] = str_eq(dir_entry("mods\\does_not_exist", ".wav", 0), "")
+    u32[arg1 + 36] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 3), "04_delta.ogg")
+    u32[arg1 + 40] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", 4), "")
+    u32[arg1 + 44] = str_eq(dir_entry("mods\\audio", ".mp3,.ogg,.wav,.flac", -1), "")
+    u32[arg1 + 48] = str_eq(dir_entry("mods\\does_not_exist", ".wav", 0), "")
     localSub = "audio"
     s1 = str_concat("a", "_", "b", "_", 3)
     s2 = str_fmt("{localSub}/{0}", $SelectedTrack)
     s3 = str_fmt("{mod_dir}\\mods\\audio\\{0}", $SelectedTrack)
     s4 = "hi"
     s4 += "!" + "2"
-    u32[arg1 + 48] = str_eq(s1, "a_b_3") && str_eq(s2, "audio/01_alpha.wav") && (file_exists(s3) == 1) && str_eq(s4, "hi!2")
+    u32[arg1 + 52] = str_eq(s1, "a_b_3") && str_eq(s2, "audio/01_alpha.wav") && (file_exists(s3) == 1) && str_eq(s4, "hi!2")
     write_str(arg2, s2, arg3)
     return_val(1)
 }

@@ -1319,16 +1319,17 @@ int main(int argc, char** argv) {
         ASSERT_TRUE(fsFlags[0] == 1, "[FS] file_exists({mod_dir} wav) failed");
         ASSERT_TRUE(fsFlags[1] == 1, "[FS] file_exists(relative flac) failed");
         ASSERT_TRUE(fsFlags[2] == 0, "[FS] file_exists(missing) returned non-zero");
-        ASSERT_TRUE(fsFlags[3] == 3, "[FS] dir_count(all audio exts) expected 3");
+        ASSERT_TRUE(fsFlags[3] == 4, "[FS] dir_count(all audio exts) expected 4");
         ASSERT_TRUE(fsFlags[4] == 2, "[FS] dir_count(wav case-insensitive) expected 2");
         ASSERT_TRUE(fsFlags[5] == 0, "[FS] dir_count(missing dir) expected 0");
         ASSERT_TRUE(fsFlags[6] == 1, "[FS] dir_entry(0) != 01_alpha.wav");
         ASSERT_TRUE(fsFlags[7] == 1, "[FS] dir_entry(1) != 02_Beta.flac");
         ASSERT_TRUE(fsFlags[8] == 1, "[FS] dir_entry(2) != 03_gamma.WAV");
-        ASSERT_TRUE(fsFlags[9] == 1, "[FS] dir_entry(3 out-of-bounds) != empty");
-        ASSERT_TRUE(fsFlags[10] == 1, "[FS] dir_entry(-1) != empty");
-        ASSERT_TRUE(fsFlags[11] == 1, "[FS] dir_entry(missing dir) != empty");
-        ASSERT_TRUE(fsFlags[12] == 1, "[Str] str_concat / str_fmt / {mod_dir} / += check failed");
+        ASSERT_TRUE(fsFlags[9] == 1, "[FS] dir_entry(3) != 04_delta.ogg");
+        ASSERT_TRUE(fsFlags[10] == 1, "[FS] dir_entry(4 out-of-bounds) != empty");
+        ASSERT_TRUE(fsFlags[11] == 1, "[FS] dir_entry(-1) != empty");
+        ASSERT_TRUE(fsFlags[12] == 1, "[FS] dir_entry(missing dir) != empty");
+        ASSERT_TRUE(fsFlags[13] == 1, "[Str] str_concat / str_fmt / {mod_dir} / += check failed");
         ASSERT_TRUE(std::strcmp(fsStr, "audio/01_alpha.wav") == 0,
                     "[Str] str_fmt output string mismatch");
 
@@ -1393,6 +1394,34 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         ASSERT_TRUE(ch0Stopped, "[Audio] ch 0 did not finish fade-out stop");
+
+        // Non-looping Ogg Vorbis I playback (clean-room decoder): starts playing and finishes naturally
+        ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\04_delta.ogg", 0, 0, 500, -1, -1) == 1,
+                    "[Audio] play 04_delta.ogg (non-loop) failed");
+        ASSERT_TRUE(Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 1,
+                    "[Audio] ch 0 should report playing immediately after Ogg play");
+        bool oggEnded = false;
+        for (int ms = 0; ms < 3000; ms += 25) {
+            if (Test_AudioOp(6, 0, "", 0, 0, 0, 0, 0) == 0) {
+                oggEnded = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        ASSERT_TRUE(oggEnded, "[Audio] non-looping Ogg Vorbis clip did not finish playing naturally");
+
+        // Looping Ogg Vorbis I playback honoring LOOPSTART=256/LOOPLENGTH=1024 metadata tags
+        ASSERT_TRUE(Test_AudioOp(1, 2, "mods\\audio\\04_delta.ogg", 1, 10, 500, -1, -1) == 1,
+                    "[Audio] play 04_delta.ogg (loop + tags) failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        ASSERT_TRUE(Test_AudioOp(6, 2, "", 0, 0, 0, 0, 0) == 1,
+                    "[Audio] looping Ogg Vorbis ch 2 stopped prematurely");
+        ASSERT_TRUE(Test_AudioOp(3, 2, "", 0, 0, 0, 0, 0) == 1, "[Audio] pause Ogg ch 2 failed");
+        ASSERT_TRUE(Test_AudioOp(6, 2, "", 0, 0, 0, 0, 0) == 0, "[Audio] paused Ogg ch 2 should report 0");
+        ASSERT_TRUE(Test_AudioOp(4, 2, "", 10, 0, 0, 0, 0) == 1, "[Audio] resume Ogg ch 2 failed");
+        ASSERT_TRUE(Test_AudioOp(6, 2, "", 0, 0, 0, 0, 0) == 1, "[Audio] resumed Ogg ch 2 should report 1");
+        ASSERT_TRUE(Test_AudioOp(2, 2, "", 0, 0, 0, 0, 0) == 1, "[Audio] stop Ogg ch 2 failed");
+        ASSERT_TRUE(Test_AudioOp(6, 2, "", 0, 0, 0, 0, 0) == 0, "[Audio] stopped Ogg ch 2 should report 0");
 
         // Start looping 01_alpha.wav right before Step 12 hot-reload to verify automatic stop + handle release
         ASSERT_TRUE(Test_AudioOp(1, 0, "{mod_dir}\\mods\\audio\\01_alpha.wav", 1, 0, 200, -1, -1) == 1,
